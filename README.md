@@ -40,8 +40,9 @@ ism = pm.gextract_variants("klf5_G", intervals=summit_iv, iterator=summit_iv)
 
 # Dense scans (iterator=1 or 20) of full CutHeadV4.3 / Cherimoya models:
 # exact-length 2114 bp strided window stitching anchored on a global
-# chromosome-origin grid (~5x faster at 10 kb / 20 bp, ~24-42x at 1 Mb / 20 bp,
-# ~300-500x at 1 Mb / 1 bp; preserves exact CheriBlock (L, C) LayerNorm geometry!)
+# chromosome-origin grid (~5x measured at 10 kb / 20 bp; ~25-44x projected at
+# 1 Mb / 20 bp and ~130-150x projected at 1 Mb / 1 bp from warm exact window
+# throughput; preserves exact CheriBlock (L, C) LayerNorm geometry!)
 runner, vtracks = pmnn.gvtrack_create_cuthead(
     "klf5_dense",
     "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d/models/KLF5FULL_v4_3_K64_s0/best.pt",

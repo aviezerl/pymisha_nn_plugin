@@ -200,6 +200,38 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
     np.testing.assert_allclose(df_leg["log_beta_L"].to_numpy(), ref["log_beta_L"][:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(df_leg["prob_left"].to_numpy(), ref["prob_2d"].sum(axis=1)[:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
 
+    # Genomic bias calibration check:
+    # 1) Must match an independent genome-wide mm10 batch closely (within ~5% on lam_int)
+    # 2) Must also stay reasonably close on a GC-rich 50/50 KLF5 peak+flank batch
+    #    (unlike neutral-flank 7-mers which shifted lam_int by 1.39x and log_phys_rate by +0.55)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r_batch = pmnn.CutHeadV4Runner(runner.model, bias_center="batch", device=device)
+
+    all_c = pm.gintervals_all()
+    chr1_len = int(all_c.loc[all_c["chrom"] == "chr1", "end"].iloc[0])
+    gw_starts = np.linspace(15_000_000, chr1_len - 15_000_000, 128, dtype=np.int64)
+    x_gw = pmnn.extract_seq_windows_onehot(pm, np.full(128, "chr1", dtype=object), gw_starts, 2114)
+    x_gw = x_gw[x_gw.sum(axis=1).min(axis=1) > 0.5]
+    o_auto_gw = runner.predict_windows(x_gw, ["lam_int", "log_phys_rate"])
+    o_batch_gw = r_batch.predict_windows(x_gw, ["lam_int", "log_phys_rate"])
+    gw_ratio = float(np.median(o_auto_gw["lam_int"] / np.maximum(o_batch_gw["lam_int"], 1e-12)))
+    gw_dlpr = float(np.median(o_auto_gw["log_phys_rate"] - o_batch_gw["log_phys_rate"]))
+
+    x_mix = np.concatenate([ohe[:64], ohe_bg[:64]], axis=0)
+    o_auto_mix = runner.predict_windows(x_mix, ["lam_int", "log_phys_rate"])
+    o_batch_mix = r_batch.predict_windows(x_mix, ["lam_int", "log_phys_rate"])
+    med_ratio = float(np.median(o_auto_mix["lam_int"] / np.maximum(o_batch_mix["lam_int"], 1e-12)))
+    med_dlpr = float(np.median(o_auto_mix["log_phys_rate"] - o_batch_mix["log_phys_rate"]))
+    print(
+        f"[BIAS CALIB OK] genome-wide batch: lam_int ratio={gw_ratio:.3f}, dlog_phys_rate={gw_dlpr:+.3f} | "
+        f"50/50 peak+flank mix: lam_int ratio={med_ratio:.3f}, dlog_phys_rate={med_dlpr:+.3f}"
+    )
+    assert 0.92 <= gw_ratio <= 1.08, f"Genomic bias mean off on genome-wide batch: ratio={gw_ratio:.3f}"
+    assert abs(gw_dlpr) < 0.12, f"Genomic bias mean off on genome-wide batch: dlog_phys_rate={gw_dlpr:+.3f}"
+    assert 0.85 <= med_ratio <= 1.15, f"Genomic bias mean too far from mixed batch: lam_int ratio={med_ratio:.3f}"
+    assert abs(med_dlpr) < 0.25, f"Genomic bias mean too far from mixed batch: dlog_phys_rate={med_dlpr:+.3f}"
+
 
 def test_cuthead_v43_live_biological_correlation_and_verbs(mm10_session, klf5_test_peaks, device):
     """Live gcor, gscreen, gsummary, gquantiles against real KLF5FULL ChEC-seq in ~/mm10."""
@@ -665,6 +697,37 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
         assert dG < 5e-4, f"{blend} S={stride} chunk dG too large: {dG}"
         assert dc < 2e-3, f"{blend} S={stride} chunk dlog1p_count too large: {dc}"
         assert sum_diff < 2e-2, f"{blend} S={stride} gsummary drift: {sum_diff}"
+
+    # 1b. Cross-chromosome chunk boundary leaving 1-3 rows on chr6 (must stay on stitch grid!)
+    a3 = int(klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]["start"].iloc[0]) // 20 * 20
+    a6 = int(klf5_test_peaks[klf5_test_peaks["chrom"] == "chr6"]["start"].iloc[0]) // 20 * 20
+    for frag in (1, 2, 3):
+        n3 = 1000 - frag
+        c_scope = pd.DataFrame({
+            "chrom": ["chr3", "chr6"],
+            "start": [a3, a6],
+            "end": [a3 + 20 * n3, a6 + 20_000],
+        })
+        for blend, stride in (("linear", 500), ("crop", 1000)):
+            pm.gvtrack_clear()
+            pmnn.clear_model_cache()
+            _, vts = pmnn.gvtrack_create_cuthead(
+                "cf", model, heads=("G", "log1p_count"), device=device, batch_size=256,
+                tiled="stitch", stitch_stride=stride, stitch_blend=blend,
+            )
+            full = pm.gextract(vts, intervals=c_scope, iterator=20, colnames=["G", "cnt"], progress=False)
+            full = full.sort_values(["intervalID", "start"]).reset_index(drop=True)
+            fr = full.iloc[n3 : n3 + frag]
+            alone = pm.gextract(
+                vts, intervals=fr[["chrom", "start", "end"]].reset_index(drop=True),
+                iterator=20, colnames=["G", "cnt"], progress=False,
+            )
+            dc_f = float(np.max(np.abs(fr["cnt"].to_numpy() - alone["cnt"].to_numpy())))
+            s_c = pm.gsummary("cf_log1p_count", intervals=c_scope, iterator=20)
+            s_diff = abs(float(s_c["Sum"]) - float(full["cnt"].sum()))
+            assert dc_f < 2e-3, f"frag={frag} {blend} S={stride} fallback drift dc={dc_f}"
+            assert s_diff < 5e-2, f"frag={frag} {blend} S={stride} gsummary drift={s_diff}"
+    print("[CROSS-CHROM FRAGMENT INVARIANCE OK] frag=1,2,3 on chr3/chr6 matched stitch grid cleanly")
 
     # 2. gextract_variants on stitched CutHeadV4.3 vtracks matches tiled=False identically!
     pm.gvtrack_clear()

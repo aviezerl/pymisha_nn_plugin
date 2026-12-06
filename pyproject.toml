@@ -11,7 +11,7 @@ dependencies = [
     "numpy",
     "pandas",
     "torch",
-    # Hooks pymisha's internal vtrack/variant dispatch; tested on pymisha 0.14–0.27.
+    # Hooks pymisha's internal vtrack/variant dispatch (verified on pymisha 0.27).
     "pymisha>=0.14,<0.30",
 ]
 

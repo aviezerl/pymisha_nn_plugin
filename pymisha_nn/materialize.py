@@ -141,15 +141,45 @@ def gtrack_create_from_model(
                     defval=float(defval),
                 )
 
-            # All data safely materialized in tmp_tracks; now swap into destination names
-            for tmp_name, out_name in zip(tmp_tracks, out_names, strict=True):
-                _ensure_parent_track_dirs(pm, out_name)
-                if pm.gtrack_exists(out_name):
-                    pm.gtrack_rm(out_name, force=True)
-                pm.gtrack_mv(tmp_name, out_name)
-                if attrs:
-                    for k, v in attrs.items():
-                        pm.gtrack_attr_set(out_name, str(k), str(v))
+            # All data safely materialized in tmp_tracks; swap into destination names
+            # using rollback-safe backups so a failure mid-swap restores all originals.
+            bak_token = f"pmnn_bak_{os.getpid()}_{uuid.uuid4().hex[:8]}_"
+            backups: list[tuple[str, str]] = []  # (backup_name, orig_out_name)
+            moved: list[str] = []
+            try:
+                for i, (tmp_name, out_name) in enumerate(zip(tmp_tracks, out_names, strict=True)):
+                    _ensure_parent_track_dirs(pm, out_name)
+                    if pm.gtrack_exists(out_name):
+                        bak_name = f"{bak_token}{i}"
+                        pm.gtrack_mv(out_name, bak_name)
+                        backups.append((bak_name, out_name))
+                    pm.gtrack_mv(tmp_name, out_name)
+                    moved.append(out_name)
+                    if attrs:
+                        for k, v in attrs.items():
+                            pm.gtrack_attr_set(out_name, str(k), str(v))
+            except Exception:
+                # Roll back already-moved tracks and restore backups
+                for out_name in moved:
+                    if pm.gtrack_exists(out_name):
+                        try:
+                            pm.gtrack_rm(out_name, force=True)
+                        except Exception:
+                            pass
+                for bak_name, orig_name in backups:
+                    if pm.gtrack_exists(bak_name):
+                        try:
+                            pm.gtrack_mv(bak_name, orig_name)
+                        except Exception:
+                            pass
+                raise
+            else:
+                for bak_name, _ in backups:
+                    if pm.gtrack_exists(bak_name):
+                        try:
+                            pm.gtrack_rm(bak_name, force=True)
+                        except Exception:
+                            pass
             return out_names
         except Exception:
             # Clean up any leftover temp tracks without touching existing user tracks

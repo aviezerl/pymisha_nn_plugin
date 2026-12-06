@@ -904,14 +904,13 @@ def _eval_stitched_siblings(
     """Evaluate exact ``in_window``-length strided windows anchored on a global
     chromosome-origin grid (multiples of ``stride``) and stitch their outputs.
 
-    Because window centers depend ONLY on chromosome coordinates (not chunk or
-    query boundaries), ``gextract``, chunked verbs (``gscreen``, ``gsummary``,
-    ``gquantiles``, ``gcor``, ``gdist``), and ``gtrack_create_from_model``
-    produce identical results on every bin.
-
-    For sparse/isolated clusters where stitching would run >= as many windows as
-    exact per-interval evaluation (e.g. scattered peaks), automatically delegates
-    those rows to exact centered window mode.
+    Because every interval is always evaluated against the same fixed
+    chromosome-origin window grid regardless of query start or chunk size,
+    ``gextract``, chunked verbs (``gscreen``, ``gsummary``, ``gquantiles``,
+    ``gcor``, ``gdist``), and ``gtrack_create_from_model`` select identical
+    windows on every bin (up to minor CUDA batch-bucket kernel rounding when
+    chunks fall into different padded batch sizes). For scattered peaks where
+    exact centered windows are preferred, register with ``tiled=False``.
     """
     out_bin = runner.out_bin_size
     out_l = runner.out_window
@@ -940,9 +939,6 @@ def _eval_stitched_siblings(
     # Exact center offset for both even and odd stride_bins:
     # (center_k - half_out) + crop_lo * out_bin == k * stride
     crop_center_offset = half_out - crop_lo * out_bin
-
-    # Collect sparse/isolated clusters to evaluate in exact centered window mode
-    window_fallback_rows: list[np.ndarray] = []
 
     for plan in stitch_plans:
         span_s = plan.tile_start
@@ -982,14 +978,6 @@ def _eval_stitched_siblings(
             buf_bins = len(ks) * stride_bins
 
         n_win = len(centers)
-
-        # Fallback for sparse/isolated clusters (e.g. scattered peaks):
-        # if stitching wouldn't save windows vs exact per-interval scoring, use
-        # exact centered windows instead of off-center stitched windows!
-        if n_win >= len(plan.row_indices):
-            window_fallback_rows.append(plan.row_indices)
-            continue
-
         runner.n_stitch_spans += 1
         win_starts = centers - half_in
         win_chroms = np.full(n_win, plan.chrom, dtype=object)
@@ -1086,29 +1074,6 @@ def _eval_stitched_siblings(
                 results[sib_name][rows] = np.interp(iv_mid, centers, stitched_scalar[h])
             else:
                 raise RuntimeError(f"Head {h!r} missing from stitched output buffers")
-
-    # Evaluate any sparse/isolated clusters in exact centered window mode in one batched call
-    if window_fallback_rows:
-        fb_rows = np.concatenate(window_fallback_rows)
-        fb_results = {sib_name: np.full(len(fb_rows), np.nan, dtype=np.float64) for sib_name, _ in siblings}
-        _eval_window_siblings(
-            pm,
-            runner,
-            cfg,
-            siblings,
-            heads,
-            chroms[fb_rows],
-            starts[fb_rows],
-            ends[fb_rows],
-            fb_results,
-            subs=None,
-            window=window,
-            batch_size=batch_size,
-            rc_average=rc_average,
-            uniform_bucket=uniform_bucket,
-        )
-        for sib_name in results:
-            results[sib_name][fb_rows] = fb_results[sib_name]
 
 
 def _eval_window_siblings(

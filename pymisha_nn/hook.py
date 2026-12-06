@@ -22,6 +22,7 @@ wraps three minimal extension points in pymisha:
 from __future__ import annotations
 
 import functools
+import sys
 from typing import Any, Callable
 
 import numpy as np
@@ -138,12 +139,55 @@ def _gbins_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
     return out
 
 
+def _patched_caller_namespace(depth: int = 1) -> dict[str, Any]:
+    """Drop-in replacement for ``pymisha.expr._caller_namespace`` that skips
+    any ``pymisha_nn.hook`` wrapper frames so user Python variables in
+    expression strings resolve identically before and after ``install(pm)``,
+    without ever leaking ``hook._wrapped`` locals (``args``, ``kwargs``, etc.).
+    """
+    frame = sys._getframe(depth + 1)
+    f = None
+    try:
+        while frame is not None and frame.f_globals.get("__name__") == __name__:
+            frame = frame.f_back
+        if frame is None:
+            return {}
+        caller_globals = frame.f_globals
+        ns = dict(caller_globals)
+        f = frame
+        chain = []
+        while f is not None and f.f_globals is caller_globals:
+            chain.append(f.f_locals)
+            f = f.f_back
+        for locals_dict in reversed(chain):
+            ns.update(locals_dict)
+        return ns
+    finally:
+        del frame
+        del f
+
+
 def install(pm: Any) -> Any:
     """Install pymisha_nn hooks into an imported ``pymisha`` module (idempotent)."""
     if getattr(pm, _INSTALLED_ATTR, False):
         return pm
 
-    from pymisha import _shared, extract, summary, vtracks
+    from pymisha import _shared, expr as pm_expr, extract, summary, vtracks
+
+    # Keep user Python variable resolution identical before and after install()
+    # across all pymisha verbs (including queries with no model vtracks).
+    if hasattr(pm_expr, "_caller_namespace"):
+        pm_expr._caller_namespace = _patched_caller_namespace
+        if hasattr(extract, "_caller_namespace"):
+            extract._caller_namespace = _patched_caller_namespace
+        if hasattr(summary, "_caller_namespace"):
+            summary._caller_namespace = _patched_caller_namespace
+        try:
+            from pymisha import windows as pm_windows
+            if hasattr(pm_windows, "_caller_namespace"):
+                pm_windows._caller_namespace = _patched_caller_namespace
+        except ImportError:
+            pass
 
     orig_compute = vtracks._compute_vtrack_values
 

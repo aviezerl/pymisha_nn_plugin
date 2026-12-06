@@ -338,10 +338,11 @@ def test_stitched_window_crop_and_linear_exact_parity(device: str):
     assert len(df_edge) == 200 and np.all(np.isfinite(df_edge["lin"].to_numpy()))
 
 
-def test_stitched_chunk_invariance_and_scattered_fallback(device: str):
+def test_stitched_chunk_invariance_across_chrom_boundaries(device: str):
     """Verify global chromosome-origin grid gives identical results across chunked
-    verbs (gsummary/gscreen vs gextract) even with off-grid starts (+7 bp) and scalar
-    heads in crop mode, AND verify scattered peaks fall back to exact centered windows."""
+    verbs (gsummary/gscreen vs gextract) even with off-grid starts (+7 bp), scalar
+    heads in crop mode, AND 1-3 row chromosome-boundary fragments (no chunk-dependent
+    fallback)."""
     base = ToySeqCNN()
 
     class TrimmedToySeqCNN(nn.Module):
@@ -354,7 +355,9 @@ def test_stitched_chunk_invariance_and_scattered_fallback(device: str):
             return {"h0": y["h0"][:, 20:80], "scalar": y["scalar"]}
 
     model = TrimmedToySeqCNN(base)
-    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    all_ch = pm.gintervals_all()
+    chrom0 = str(all_ch["chrom"].iloc[0])
+    chrom1 = str(all_ch["chrom"].iloc[1]) if len(all_ch) > 1 else chrom0
 
     # 1. Off-grid start (+7 bp) over 40 kb @ 20 bp (2000 bins -> crosses 1000-row chunk boundary)
     for blend, stride in (("linear", 30), ("crop", 31), ("crop", 60)):
@@ -383,25 +386,44 @@ def test_stitched_chunk_invariance_and_scattered_fallback(device: str):
         np.testing.assert_allclose(part["h0"].to_numpy(), f2["h0"].to_numpy(), rtol=1e-5, atol=1e-5)
         np.testing.assert_allclose(part["sc"].to_numpy(), f2["sc"].to_numpy(), rtol=1e-5, atol=1e-5)
 
-        # gsummary chunks at 1000 rows — its Sum must match full gextract sum!
         summ_h0 = pm.gsummary("st_h0", intervals=scope, iterator=20)
         summ_sc = pm.gsummary("st_sc", intervals=scope, iterator=20)
         np.testing.assert_allclose(float(summ_h0["Sum"]), float(full["h0"].sum()), rtol=1e-5, atol=1e-4)
         np.testing.assert_allclose(float(summ_sc["Sum"]), float(full["sc"].sum()), rtol=1e-5, atol=1e-4)
 
-    # 2. Scattered peaks under tiled="stitch" must fall back to exact centered windows
-    pm.gvtrack_clear()
-    pmnn.clear_model_cache()
-    r_w = pmnn.GenericPyTorchRunner(model, in_window=100, out_window=60, device=device)
-    r_s = pmnn.GenericPyTorchRunner(model, in_window=100, out_window=60, device=device)
-    pmnn.gvtrack_create_model("pk_w", r_w, window=100, head="h0", tiled=False)
-    pmnn.gvtrack_create_model("pk_s", r_s, window=100, head="h0", tiled="stitch", stitch_stride=30)
-    starts = np.arange(10_000, 90_000, 10_000)
-    peaks = pd.DataFrame({"chrom": [chrom0] * len(starts), "start": starts, "end": starts + 20})
-    df_pk = pm.gextract(["pk_w", "pk_s"], intervals=peaks, iterator=peaks, colnames=["w", "s"], progress=False)
-    assert r_s.n_stitch_spans == 0
-    assert r_s.n_windows_scored == len(peaks)
-    np.testing.assert_allclose(df_pk["s"].to_numpy(), df_pk["w"].to_numpy(), rtol=1e-5, atol=1e-5)
+    # 2. Cross-chromosome chunk boundary leaving 1, 2, or 3 fragment rows on chrom1:
+    # must stay on the stitch grid identically whether evaluated alone or inside a multi-chrom query!
+    for frag in (1, 2, 3):
+        n0 = 1000 - frag
+        c_scope = pd.DataFrame({
+            "chrom": [chrom0, chrom1],
+            "start": [10_000, 10_000],
+            "end": [10_000 + 20 * n0, 10_000 + 20_000],
+        })
+        for blend, stride in (("linear", 30), ("crop", 60)):
+            pm.gvtrack_clear()
+            pmnn.clear_model_cache()
+            r = pmnn.GenericPyTorchRunner(model, in_window=100, out_window=60, device=device)
+            pmnn.gvtrack_create_model(
+                "st_h0", r, window=100, head="h0", tiled="stitch",
+                stitch_stride=stride, stitch_blend=blend, batch_size=64,
+            )
+            pmnn.gvtrack_create_model(
+                "st_sc", r, window=100, head="scalar", tiled="stitch",
+                stitch_stride=stride, stitch_blend=blend, batch_size=64,
+            )
+            full = pm.gextract(
+                ["st_h0", "st_sc"], intervals=c_scope, iterator=20, colnames=["h0", "sc"], progress=False
+            ).sort_values(["intervalID", "start"]).reset_index(drop=True)
+            fr = full.iloc[n0 : n0 + frag]
+            alone = pm.gextract(
+                ["st_h0", "st_sc"], intervals=fr[["chrom", "start", "end"]].reset_index(drop=True),
+                iterator=20, colnames=["h0", "sc"], progress=False,
+            )
+            np.testing.assert_allclose(alone["h0"].to_numpy(), fr["h0"].to_numpy(), rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(alone["sc"].to_numpy(), fr["sc"].to_numpy(), rtol=1e-5, atol=1e-5)
+            summ_sc = pm.gsummary("st_sc", intervals=c_scope, iterator=20)
+            np.testing.assert_allclose(float(summ_sc["Sum"]), float(full["sc"].sum()), rtol=1e-5, atol=1e-4)
 
 
 def test_track_input_cnn_parity(device: str):
@@ -659,8 +681,80 @@ def test_validation_and_gvtrack_filter_rejection(device: str):
     assert raised_ni, "Expected NotImplementedError when evaluating a filtered model vtrack"
 
 
+def test_user_python_vars_in_expressions_after_install(device: str):
+    """Regression test: Python variables in expression strings MUST keep working
+    across all wrapped pymisha verbs after install(pm) — both without and with
+    model vtracks — and must never leak hook._wrapped local names (args/active)."""
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0], "start": [0], "end": [10_000]})
+    thr = 0.2  # noqa: F841
+    k = 3.0  # noqa: F841
+    args = 2.5  # noqa: F841  (collides with hook._wrapped param name if frame not skipped!)
+    breaks = [0.0, 0.1, 0.2, 0.5, 1.0]
+
+    # 1. Non-model track queries using local Python variables
+    df_e = pm.gextract("dense_track * k", intervals=iv, iterator=50, colnames=["v"], progress=False)
+    df_e_ref = pm.gextract("dense_track * k", intervals=iv, iterator=50, colnames=["v"], progress=False, vars={"k": 3.0})
+    np.testing.assert_allclose(df_e["v"].to_numpy(), df_e_ref["v"].to_numpy(), equal_nan=True)
+
+    # Variable named 'args' must resolve to our float 2.5, NOT hook._wrapped's tuple!
+    df_args = pm.gextract("dense_track * args", intervals=iv, iterator=50, colnames=["v"], progress=False)
+    df_args_ref = pm.gextract("dense_track * 2.5", intervals=iv, iterator=50, colnames=["v"], progress=False)
+    np.testing.assert_allclose(df_args["v"].to_numpy(), df_args_ref["v"].to_numpy(), equal_nan=True)
+
+    sc = pm.gscreen("dense_track > thr", intervals=iv, iterator=50)
+    sc_ref = pm.gscreen("dense_track > thr", intervals=iv, iterator=50, vars={"thr": 0.2})
+    assert (sc is None) == (sc_ref is None)
+    if sc is not None:
+        assert len(sc) == len(sc_ref)
+
+    su = pm.gsummary("dense_track * k", intervals=iv, iterator=50)
+    su_ref = pm.gsummary("dense_track * k", intervals=iv, iterator=50, vars={"k": 3.0})
+    np.testing.assert_allclose(float(su["Sum"]), float(su_ref["Sum"]))
+
+    q = pm.gquantiles("dense_track * k", [0.5, 0.9], intervals=iv, iterator=50)
+    q_ref = pm.gquantiles("dense_track * k", [0.5, 0.9], intervals=iv, iterator=50, vars={"k": 3.0})
+    np.testing.assert_allclose(np.asarray(q, dtype=float), np.asarray(q_ref, dtype=float), equal_nan=True)
+
+    gd = pm.gdist("dense_track * k", breaks, intervals=iv, iterator=50)
+    gd_ref = pm.gdist("dense_track * k", breaks, intervals=iv, iterator=50, vars={"k": 3.0})
+    np.testing.assert_array_equal(gd, gd_ref)
+
+    mat = pm.gextract_matrix("dense_track * k", intervals=iv, iterator=50)
+    mat_ref = pm.gextract_matrix("dense_track * 3.0", intervals=iv, iterator=50)
+    np.testing.assert_allclose(mat, mat_ref, equal_nan=True)
+
+    # Undefined variable whose name exists inside hook._wrapped ('active') MUST fail!
+    raised_unk = False
+    try:
+        pm.gextract("dense_track * active", intervals=iv, iterator=50, progress=False)
+    except ValueError:
+        raised_unk = True
+    assert raised_unk, "hook._wrapped local 'active' leaked into user expression namespace!"
+
+    # 2. Model vtrack queries using local Python variables across all verbs
+    pmnn.gvtrack_create_model("v_var", ToySeqCNN(), window=100, out_window=100, head="h0", device=device, tiled=False)
+    iv2 = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [11_000]})
+    scale = 2.0  # noqa: F841
+    m_df = pm.gextract("v_var * scale", intervals=iv2, iterator=100, colnames=["v"], progress=False)
+    m_ref = pm.gextract("v_var * 2.0", intervals=iv2, iterator=100, colnames=["v"], progress=False)
+    np.testing.assert_allclose(m_df["v"].to_numpy(), m_ref["v"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+    m_su = pm.gsummary("v_var * scale", intervals=iv2, iterator=100)
+    np.testing.assert_allclose(float(m_su["Sum"]), float(m_ref["v"].sum()), rtol=1e-5, atol=1e-4)
+
+    m_q = pm.gquantiles("v_var * scale", [0.5], intervals=iv2, iterator=100)
+    cutoff = float(np.asarray(m_q, dtype=float).ravel()[0])  # noqa: F841
+    m_sc = pm.gscreen("v_var * scale > cutoff", intervals=iv2, iterator=100)
+    assert m_sc is not None and len(m_sc) > 0
+
+    m_mat = pm.gextract_matrix("v_var * scale", intervals=iv2, iterator=100)
+    np.testing.assert_allclose(m_mat.ravel(), m_ref["v"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+
 def test_cherimoya_multigroup_signal_groups_mapping(device: str):
-    """CherimoyaRunner maps track_idx across multi-group signal_groups=[2, 3]."""
+    """CherimoyaRunner maps track_idx across multi-group signal_groups=[2, 3] AND
+    normalizes multi-channel (stranded) groups with one joint softmax across channels*length."""
 
     class MockCherimoya(nn.Module):
         def __init__(self) -> None:
@@ -670,25 +764,34 @@ def test_cherimoya_multigroup_signal_groups_mapping(device: str):
 
         def forward(self, x: torch.Tensor):
             b = x.shape[0]
-            # 5 profile tracks (values 0..4), 2 group counts (values 10, 20)
+            # 5 profile tracks with distinct logits across channels & positions, 2 group counts
+            pos = torch.linspace(-1.0, 1.0, 100, device=x.device)
             prof = torch.zeros((b, 5, 100), dtype=torch.float32, device=x.device)
             for t in range(5):
-                prof[:, t, :] = float(t)
-            cnts = torch.tensor([[10.0, 20.0]], dtype=torch.float32, device=x.device).expand(b, 2)
+                prof[:, t, :] = float(t) * 0.5 + pos
+            cnts = torch.tensor([[3.0, 5.0]], dtype=torch.float32, device=x.device).expand(b, 2)
             return prof, cnts
 
     mock = MockCherimoya()
-    r0 = pmnn.CherimoyaRunner(mock, track_idx=1, in_window=200, out_window=100, device=device)
+    r0 = pmnn.CherimoyaRunner(mock, track_idx=0, in_window=200, out_window=100, device=device)
+    r1 = pmnn.CherimoyaRunner(mock, track_idx=1, in_window=200, out_window=100, device=device)
     r3 = pmnn.CherimoyaRunner(mock, track_idx=3, in_window=200, out_window=100, device=device)
-    assert r0.group_idx == 0
-    assert r3.group_idx == 1
+    assert r0.group_idx == 0 and r1.group_idx == 0 and r3.group_idx == 1
     x = np.zeros((2, 4, 200), dtype=np.float32)
-    o0 = r0.predict_windows(x, ["count", "profile"])
+    o0 = r0.predict_windows(x, ["count", "profile", "profile_prob", "profile_counts"])
+    o1 = r1.predict_windows(x, ["count", "profile", "profile_prob", "profile_counts"])
     o3 = r3.predict_windows(x, ["count", "profile"])
-    np.testing.assert_allclose(o0["count"], [10.0, 10.0])
-    np.testing.assert_allclose(o3["count"], [20.0, 20.0])
-    np.testing.assert_allclose(o0["profile"][:, 0], [1.0, 1.0])
-    np.testing.assert_allclose(o3["profile"][:, 0], [3.0, 3.0])
+    np.testing.assert_allclose(o0["count"], [3.0, 3.0])
+    np.testing.assert_allclose(o3["count"], [5.0, 5.0])
+    # Stranded group [2] (tracks 0 & 1): joint softmax sums to 1.0 across both strands,
+    # and summed profile_counts equals expm1(count)!
+    prob_sum = o0["profile_prob"].sum(axis=-1) + o1["profile_prob"].sum(axis=-1)
+    cnt_sum = o0["profile_counts"].sum(axis=-1) + o1["profile_counts"].sum(axis=-1)
+    np.testing.assert_allclose(prob_sum, [1.0, 1.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(cnt_sum, np.expm1(o0["count"]), rtol=1e-5, atol=1e-4)
+    # Channel 1 had higher logits (+0.5) than channel 0, so it must carry >50% of the mass
+    assert float(o1["profile_prob"][0].sum()) > float(o0["profile_prob"][0].sum())
+    assert pmnn.__version__ == "0.2.0"
 
 
 def test_gtrack_create_from_model_multihead(device: str):

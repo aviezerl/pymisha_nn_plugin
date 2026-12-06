@@ -68,9 +68,9 @@ This is the single most important knob to understand:
   - `stitch_blend="linear"` (recommended with `stitch_stride=500`): triangular overlap-add across overlapping 1000 bp outputs — eliminates window-edge seams (`r = 0.9997–0.9999`).
   - `stitch_blend="crop"` (required for `stitch_stride=1000`, optional for `500`): keeps the non-overlapping central `stitch_stride` bp of each window.
   - Scalar heads (`log1p_count`, Cherimoya `count`) are linearly interpolated between consecutive stitched window centers (`r = 0.976` at `S=500`, `0.988` for Cherimoya), with bracketing windows at span edges so values never clamp flat.
-  - Because window centers are anchored to chromosome coordinates rather than query starts, `gextract`, chunked verbs (`gscreen`, `gsummary`, `gquantiles`, `gcor`, `gdist`), and `gtrack_create_from_model` agree consistently even on off-grid scopes.
-  - On sparse/scattered peaks where stitching would not reduce window count, `tiled="stitch"` automatically falls back to exact centered windows. Inside `gextract_variants`, both `ref` and `alt` are automatically locked to exact window mode with uniform batch bucketing.
-  - Measured speedups vs exact per-bin scoring on NVIDIA A40: `~5×` at 10 kb / 20 bp, `~24–42×` at 1 Mb / 20 bp (`2.14–3.91 Mb/s`), and `~300–500×` at 1 Mb / 1 bp.
+  - Because window centers are anchored to chromosome coordinates rather than query starts (with no chunk-dependent window fallback), `gextract`, chunked verbs (`gscreen`, `gsummary`, `gquantiles`, `gcor`, `gdist`), and `gtrack_create_from_model` select identical windows even on off-grid scopes and cross-chromosome chunk boundaries (up to minor CUDA batch-bucket rounding on `CheriBlock` models when chunks fall into different padded batch sizes).
+  - For scattered peaks where exact centered windows are desired, use `tiled=False` (or `tiled="auto"`). Inside `gextract_variants`, both `ref` and `alt` are automatically locked to exact window mode with uniform batch bucketing.
+  - Speedups on NVIDIA A40 (`CutHeadV4.3`, 5 heads): `~5×` **measured** directly at 10 kb / 20 bp (`23 ms` vs `116 ms`); at 1 Mb, measured stitched throughput (`2.08–3.73 Mb/s` @ 20 bp, `0.54–0.63 Mb/s` @ 1 bp) implies **projected** speedups of `~25–44×` at 20 bp and `~130–150×` at 1 bp relative to warm exact window throughput (`4,205 loci/s`).
 - Under `tiled="auto"`, `pymisha_nn` **never** auto-tiles backbone heads — it only auto-tiles strictly shift-equivariant heads (`G_local`, `occ_dna*`, `log_beta_*_raw`) so accuracy never silently drifts.
 
 ---
@@ -92,7 +92,7 @@ This is the single most important knob to understand:
 | `"A"` | 1 bp | Local MNase cleavage activity | No (window) | Yes (`r = 0.9998`) |
 | `"E"` | 1 bp | Exposure `1 - P` | No (window) | Yes |
 | `"lam_int"` | 1 bp | Effective cut intensity `A * E * beta_mid` | No (window) | Yes |
-| `"log_beta_L"`, `"log_beta_R"` | 1 bp | Deterministic centered MNase bias (frozen 7-mer mean on legacy checkpoints; see `bias_center`) | No (window) | Yes |
+| `"log_beta_L"`, `"log_beta_R"` | 1 bp | Deterministic centered MNase bias (calibrated genomic baseline on legacy checkpoints; see `bias_center`) | No (window) | Yes |
 | `"prob_left"`, `"prob_right"` | 1 bp | Marginal 1D fragment-end probabilities from 2D V-plot | No (window) | Yes |
 | `"log_phys_rate"` | scalar | Log total 2D physics rate | No (window) | Yes |
 | `"G_local"` | 1 bp | Direct DNA generator affinity (no backbone) | **Yes (exact)** | Yes |
@@ -100,7 +100,7 @@ This is the single most important knob to understand:
 | `"occ_dna_max"`, `"occ_dna_sum"` | 1 bp | Max / sum occupancy across all `K` motif filters | **Yes (exact)** | Yes |
 | `"log_beta_L_raw"`, `"log_beta_R_raw"` | 1 bp | Uncentered MNase bias (matches `score_sequences()`) | **Yes (exact)** | Yes |
 
-> **Deterministic MNase bias centering (`bias_center="auto"`):** Older `CutHeadV4` checkpoints saved without `bias_center_mode` default to per-batch mean centering inside `CutHeadV4.predict_tracks()`, which makes `log_beta_L/R`, `lam_int`, `prob_left/right`, and `log_phys_rate` depend on what other loci happen to be in the same batch. By default (`bias_center="auto"`), `CutHeadV4Runner` computes the exact deterministic mean over all 16,384 neutral-flanked 7-mers once at load time and freezes that constant, making every head 100% batch-independent. Pass `bias_center="batch"` only if you explicitly want to match legacy batch-centered `predict_tracks()` output (emits a `RuntimeWarning`), or pass a custom float constant. Newer checkpoints trained with `bias_center_mode="ema"` / `"none"` already use fixed centering and ignore `bias_center`.
+> **Deterministic MNase bias centering (`bias_center="auto"`):** Older `CutHeadV4` checkpoints saved without `bias_center_mode` default to per-batch mean centering inside `CutHeadV4.predict_tracks()`, which makes `log_beta_L/R`, `lam_int`, `prob_left/right`, and `log_phys_rate` depend on what other loci happen to be in the same batch. By default (`bias_center="auto"`), `CutHeadV4Runner` computes a fixed genomic baseline mean once at load time over evenly-spaced N-free 2114 bp windows across the active genome, making every head 100% batch-independent and closely matching genome-wide batches (while differing by ~0.10–0.15 on GC-rich peak-only batches because MNase prefers AT-rich DNA — an approximation to per-batch centering, not an exact identity). Pass `bias_center="batch"` only if you explicitly want legacy batch-centered `predict_tracks()` output (emits a `RuntimeWarning`), or pass a custom float constant (e.g. calibrated on a specific peak set). Newer checkpoints trained with `bias_center_mode="ema"` / `"none"` already use fixed centering and ignore `bias_center`.
 
 #### Scoring peaks alongside real observed tracks
 

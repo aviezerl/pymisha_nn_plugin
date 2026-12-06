@@ -31,6 +31,7 @@ import torch.nn.functional as F
 
 from .engine import ModelRunner, clear_model_cache
 from .hook import install
+from .inputs import extract_seq_windows_onehot
 
 _VTRACK_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*$")
 
@@ -360,21 +361,88 @@ def _validate_cuthead_head(head: str, K: int) -> None:
     )
 
 
-def _compute_7mer_bias_mean(mnase_bias: nn.Module, device: torch.device) -> float:
-    """Deterministic expected mean of ``mnase_bias._raw`` over all 16,384 7-mers
-    with neutral (0.25) flanks. Matches ``CutHeadV4.export_7mer_bias``'s bank,
-    is RC-symmetric (so mean(log_bL) == mean(log_bR)), and removes batch coupling
-    from legacy ``center_mode='batch'`` checkpoints."""
-    idx = np.arange(16384, dtype=np.int32)
-    seqs = np.full((16384, 4, 13), 0.25, dtype=np.float32)
-    seqs[:, :, 3:10] = 0.0
-    for pos in range(7):
-        base = (idx >> (2 * (6 - pos))) & 3
-        seqs[idx, base, 3 + pos] = 1.0
+def _compute_genomic_bias_mean(
+    mnase_bias: nn.Module,
+    device: torch.device,
+    *,
+    n_windows: int = 256,
+    window: int = 2114,
+) -> float:
+    """Deterministic genomic baseline mean of ``mnase_bias._raw`` for legacy
+    ``center_mode='batch'`` checkpoints.
+
+    Samples evenly-spaced N-free genomic windows across the active pymisha
+    genome (proportional to chromosome length, avoiding chromosome ends) and
+    evaluates ``0.5 * (mean(log_bL) + mean(log_bR))`` — the exact centering
+    formula of ``LocalMNaseBiasRF.forward`` on real genomic DNA rather than
+    out-of-distribution 0.25-flanked 7-mers. Falls back to deterministic
+    synthetic one-hot DNA if no pymisha database is attached.
+    """
+    x_use: np.ndarray | None = None
+    use_valid_mask = False
+
+    try:
+        import pymisha as pm
+        from pymisha import _shared
+
+        if getattr(_shared, "_GROOT", None) is not None:
+            all_chr = pm.gintervals_all()
+            if all_chr is not None and len(all_chr) > 0:
+                valid = all_chr[all_chr["end"] >= window].sort_values("chrom").reset_index(drop=True)
+                if len(valid) > 0:
+                    chroms = valid["chrom"].astype(str).to_numpy()
+                    lengths = valid["end"].to_numpy(dtype=np.int64)
+                    cum = np.cumsum(lengths)
+                    total_len = int(cum[-1])
+                    n_cand = max(n_windows * 2, 384)
+                    lo_g = int(0.02 * total_len)
+                    hi_g = max(lo_g + 1, int(0.98 * total_len))
+                    g_pos = np.linspace(lo_g, hi_g, n_cand, dtype=np.int64)
+                    c_idx = np.clip(np.searchsorted(cum, g_pos, side="right"), 0, len(chroms) - 1)
+                    prev_cum = np.where(c_idx > 0, cum[np.maximum(c_idx - 1, 0)], 0)
+                    local_mid = g_pos - prev_cum
+                    win_starts = np.clip(local_mid - (window // 2), 0, lengths[c_idx] - window)
+                    c_arr = chroms[c_idx].astype(object)
+                    x_cand = extract_seq_windows_onehot(pm, c_arr, win_starts, window)
+                    n_free = x_cand.sum(axis=1).min(axis=1) > 0.5
+                    if int(n_free.sum()) >= 16:
+                        x_ok = x_cand[n_free]
+                        if len(x_ok) > n_windows:
+                            pick = np.linspace(0, len(x_ok) - 1, n_windows, dtype=np.int64)
+                            x_ok = x_ok[pick]
+                        x_use = x_ok
+                    elif float(x_cand.sum()) > 0.0:
+                        x_use = x_cand[:n_windows]
+                        use_valid_mask = True
+    except Exception:
+        x_use = None
+
+    if x_use is None or len(x_use) == 0:
+        rng = np.random.default_rng(0)
+        bases = rng.integers(0, 4, size=(n_windows, window))
+        x_use = np.zeros((n_windows, 4, window), dtype=np.float32)
+        rows_i = np.arange(n_windows)[:, None]
+        cols_i = np.arange(window)[None, :]
+        x_use[rows_i, bases, cols_i] = 1.0
+        use_valid_mask = False
+
+    total_sum = 0.0
+    total_count = 0
     with torch.inference_mode():
-        x = torch.from_numpy(seqs).to(device)
-        vals = mnase_bias._raw(x)[:, 6].float()
-        return float(vals.mean().item())
+        for i in range(0, len(x_use), 128):
+            xt = torch.from_numpy(np.ascontiguousarray(x_use[i : i + 128], dtype=np.float32)).to(device)
+            lbL = mnase_bias._raw(xt).float()
+            lbR = mnase_bias._raw(xt.flip(dims=(1, 2))).flip(dims=(1,)).float()
+            if use_valid_mask:
+                m = xt.sum(dim=1) > 0.5
+                n_m = int(m.sum().item())
+                if n_m > 0:
+                    total_sum += float(0.5 * (lbL[m].sum().item() + lbR[m].sum().item()))
+                    total_count += n_m
+            else:
+                total_sum += float(0.5 * (lbL.sum().item() + lbR.sum().item()))
+                total_count += int(lbL.numel())
+    return total_sum / max(total_count, 1)
 
 
 class CutHeadV4Runner(ModelRunner):
@@ -387,11 +455,11 @@ class CutHeadV4Runner(ModelRunner):
         ``bias_center_mode="batch"`` (newer ``"ema"`` / ``"none"`` checkpoints
         are already batch-independent and ignore this setting):
 
-        - ``"auto"`` (default): freeze a deterministic scalar centering constant
-          computed once from ``mnase_bias._raw`` over all 16,384 7-mers with
-          neutral flanks. Guarantees that ``log_beta_L/R``, ``lam_int``,
+        - ``"auto"`` (default): freeze a deterministic genomic baseline constant
+          calibrated once over evenly-spaced N-free 2114 bp windows across the
+          active pymisha genome. Guarantees that ``log_beta_L/R``, ``lam_int``,
           ``prob_left/right``, and ``log_phys_rate`` are **100% batch-independent**
-          (a locus gets the exact same value regardless of what else is in the query).
+          while staying close to the real genomic batch mean seen at training time.
         - ``float``: use that explicit scalar centering constant.
         - ``"batch"``: preserve legacy ``predict_tracks`` per-batch mean centering
           (values for bias-dependent heads vary with batch composition).
@@ -446,7 +514,7 @@ class CutHeadV4Runner(ModelRunner):
         self._fixed_bias_mean: float | None = None
         if model_center_mode == "batch":
             if bias_center == "auto":
-                self._fixed_bias_mean = _compute_7mer_bias_mean(self.model.mnase_bias, self.device)
+                self._fixed_bias_mean = _compute_genomic_bias_mean(self.model.mnase_bias, self.device)
             elif bias_center == "batch":
                 self._fixed_bias_mean = None
                 warnings.warn(
@@ -830,18 +898,35 @@ class CutHeadV4Runner(ModelRunner):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_cherimoya_group_idx(model: Any, track_idx: int, group_idx: int | None) -> int:
-    """Map profile channel *track_idx* to its count group via ``model.signal_groups``."""
-    if group_idx is not None:
-        return int(group_idx)
+def _resolve_cherimoya_group_span(
+    model: Any, track_idx: int, group_idx: int | None
+) -> tuple[int, int, int]:
+    """Map profile channel *track_idx* to ``(group_idx, group_start, group_end)``
+    via ``model.signal_groups``.
+
+    Cherimoya normalizes multi-channel (e.g. stranded ``[2]``) signal groups with
+    one joint softmax across ``(group_width * out_length)`` so the group's channels
+    sum to 1.0 in probability and ``expm1(count)`` in expected counts.
+    """
     sgs = getattr(model, "signal_groups", None)
     if not sgs:
-        return int(track_idx)
+        g = int(track_idx) if group_idx is None else int(group_idx)
+        return g, int(track_idx), int(track_idx) + 1
+    if group_idx is not None:
+        g = int(group_idx)
+        if not (0 <= g < len(sgs)):
+            raise ValueError(f"group_idx={g} out of range for model.signal_groups={list(sgs)}")
+        start = sum(int(w) for w in sgs[:g])
+        end = start + int(sgs[g])
+        if start <= track_idx < end:
+            return g, start, end
+        return g, int(track_idx), int(track_idx) + 1
     offset = 0
     for g_idx, width in enumerate(sgs):
-        if offset <= track_idx < offset + int(width):
-            return g_idx
-        offset += int(width)
+        w = int(width)
+        if offset <= track_idx < offset + w:
+            return g_idx, offset, offset + w
+        offset += w
     raise ValueError(
         f"track_idx={track_idx} out of range for model.signal_groups={list(sgs)}"
     )
@@ -896,15 +981,19 @@ class CherimoyaRunner(ModelRunner):
         self.model.eval()
         self.pad_batch = self.device.type == "cuda"
         self.track_idx = int(track_idx)
-        self.group_idx = _resolve_cherimoya_group_idx(self.model, self.track_idx, group_idx)
+        self.group_idx, self._group_start, self._group_end = _resolve_cherimoya_group_span(
+            self.model, self.track_idx, group_idx
+        )
 
     def _run_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, np.ndarray]:
         with torch.inference_mode(), self._autocast_ctx():
-            y_prof, y_cnt = self.model(x_t)
-            y_prof = y_prof.float()
+            y_prof_all, y_cnt = self.model(x_t)
+            y_prof_all = y_prof_all.float()
             y_cnt = y_cnt.float()
-            if y_prof.ndim == 3:
-                y_prof = y_prof[:, self.track_idx, :]
+            if y_prof_all.ndim == 3:
+                y_prof = y_prof_all[:, self.track_idx, :]
+            else:
+                y_prof = y_prof_all
             if y_cnt.ndim == 2:
                 y_cnt = y_cnt[:, self.group_idx]
             out: dict[str, torch.Tensor] = {}
@@ -913,7 +1002,16 @@ class CherimoyaRunner(ModelRunner):
             if "profile" in heads:
                 out["profile"] = y_prof
             if "profile_prob" in heads or "profile_counts" in heads:
-                prob = F.softmax(y_prof, dim=-1)
+                g_start, g_end = self._group_start, self._group_end
+                if y_prof_all.ndim == 3 and (g_end - g_start) > 1 and g_end <= y_prof_all.shape[1]:
+                    # Joint softmax over all channels × positions in the signal group
+                    # (matches cherimoya's _mixture_loss / ExpectedCountsWrapper).
+                    grp = y_prof_all[:, g_start:g_end, :]
+                    b_sz, g_w, seq_l = grp.shape
+                    grp_prob = F.softmax(grp.reshape(b_sz, g_w * seq_l), dim=-1).reshape(b_sz, g_w, seq_l)
+                    prob = grp_prob[:, self.track_idx - g_start, :]
+                else:
+                    prob = F.softmax(y_prof, dim=-1)
                 if "profile_prob" in heads:
                     out["profile_prob"] = prob
                 if "profile_counts" in heads:
