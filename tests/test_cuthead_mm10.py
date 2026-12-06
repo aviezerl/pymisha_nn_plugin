@@ -149,8 +149,8 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
         ref_mean = ref[h][:, 350:650].mean(axis=1)
         np.testing.assert_allclose(df_ord[h].to_numpy(), ref_mean, rtol=1e-5, atol=1e-5)
 
-    # Legacy bias_center_mode="batch" checkpoint MUST refuse bias-centered heads when bias_center=None
-    for bh in ("log_beta_L", "lam_int", "prob_left", "prob_right", "log_phys_rate"):
+    # Legacy bias_center_mode="batch" checkpoint MUST refuse ALL 6 bias-centered heads when bias_center=None
+    for bh in ("log_beta_L", "log_beta_R", "lam_int", "prob_left", "prob_right", "log_phys_rate"):
         raised_reg = False
         try:
             pmnn.gvtrack_create_cuthead("bad_bc", runner.model, heads=(bh,), device=device)
@@ -165,7 +165,35 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
             raised_pred = True
         assert raised_pred, f"Expected ValueError predicting {bh!r} with bias_center=None on legacy ckpt"
 
-    # Calibrate deterministic training-mix bias_center using the checkpoint's training peaks + negatives
+    # Passing bias_center="auto" must raise ValueError with removal hint
+    try:
+        pmnn.CutHeadV4Runner(runner.model, bias_center="auto", device=device)
+        assert False, "Expected ValueError for removed bias_center='auto'"
+    except ValueError as exc:
+        assert "removed" in str(exc)
+
+    # Passing bias_center= together with an existing CutHeadV4Runner must raise ValueError (not silently ignore)
+    try:
+        pmnn.gvtrack_create_cuthead("bad_runner_bc", runner, heads=("G",), bias_center=-0.65)
+        assert False, "Expected ValueError when passing bias_center alongside an existing runner"
+    except ValueError:
+        pass
+
+    # Calibrate deterministic training-mix bias_center using the checkpoint's training peaks + negatives.
+    # Also verify calibrating an existing CUDA runner with device="cpu" does NOT break the CUDA runner!
+    bc_cpu = pmnn.calibrate_cuthead_bias_center(
+        runner,
+        KLF5_POOLED_NPZ,
+        KLF5_NEGS_NPZ,
+        negative_ratio=0.25,
+        jitter=500,
+        n_peaks=128,
+        seed=0,
+        device="cpu",
+    )
+    assert np.isfinite(bc_cpu)
+    _ = runner.predict_windows(ohe[:2], ["G"])  # runner must still run cleanly on its original device!
+
     bc = pmnn.calibrate_cuthead_bias_center(
         runner.model,
         KLF5_POOLED_NPZ,
@@ -177,6 +205,11 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
         device=device,
     )
     assert np.isfinite(bc)
+
+    # Numeric scalar coercion: np.float32, np.int64, and 0-d np.ndarray must all be accepted
+    for scalar_bc in (np.float32(bc), np.array(bc, dtype=np.float32), np.int64(0)):
+        r_tmp = pmnn.CutHeadV4Runner(runner.model, bias_center=scalar_bc, device=device)
+        assert np.isclose(r_tmp.fixed_bias_mean, float(scalar_bc), atol=1e-6)
 
     r_cal = pmnn.CutHeadV4Runner(runner.model, bias_center=bc, device=device)
     assert r_cal.fixed_bias_mean == bc

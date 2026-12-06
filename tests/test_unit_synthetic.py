@@ -791,7 +791,7 @@ def test_cherimoya_multigroup_signal_groups_mapping(device: str):
     np.testing.assert_allclose(cnt_sum, np.expm1(o0["count"]), rtol=1e-5, atol=1e-4)
     # Channel 1 had higher logits (+0.5) than channel 0, so it must carry >50% of the mass
     assert float(o1["profile_prob"][0].sum()) > float(o0["profile_prob"][0].sum())
-    assert pmnn.__version__ == "0.2.0"
+    assert pmnn.__version__ == "0.2.1"
 
 
 def test_gtrack_create_from_model_multihead(device: str):

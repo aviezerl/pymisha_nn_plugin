@@ -39,4 +39,4 @@ __all__ = [
     "invalidate_chrom_size_cache",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

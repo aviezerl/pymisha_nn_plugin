@@ -17,7 +17,9 @@ Provides:
 
 from __future__ import annotations
 
+import copy
 import inspect
+import numbers
 import os
 import re
 import sys
@@ -369,6 +371,22 @@ def _validate_cuthead_head(head: str, K: int) -> None:
     )
 
 
+def _coerce_numeric_bias_center(val: Any) -> float | None:
+    """Coerce numeric scalars (Python int/float, numpy float32/int64, 0-d ndarray/Tensor)
+    to Python float, returning None if *val* is not a real numeric scalar."""
+    if isinstance(val, (bool, np.bool_)):
+        return None
+    if isinstance(val, numbers.Real):
+        return float(val)
+    if isinstance(val, np.ndarray) and val.ndim == 0:
+        if np.issubdtype(val.dtype, np.number) and not np.issubdtype(val.dtype, np.complexfloating):
+            return float(val.item())
+        return None
+    if isinstance(val, torch.Tensor) and val.ndim == 0 and val.dtype != torch.bool and not val.is_complex():
+        return float(val.item())
+    return None
+
+
 def _load_loci_chroms_mids(
     loci: str | os.PathLike[str] | Any,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -376,12 +394,15 @@ def _load_loci_chroms_mids(
     import pandas as pd
 
     if isinstance(loci, (str, os.PathLike)):
-        d = np.load(str(loci), allow_pickle=True)
-        chroms = np.asarray(d["chroms"]).astype(str)
-        if "mids" in d:
-            mids = np.asarray(d["mids"], dtype=np.int64)
-        else:
-            mids = (np.asarray(d["starts"], dtype=np.int64) + np.asarray(d["ends"], dtype=np.int64)) // 2
+        with np.load(str(loci), allow_pickle=False) as d:
+            chroms = np.asarray(d["chroms"]).astype(str)
+            if "mids" in d:
+                mids = np.asarray(d["mids"], dtype=np.int64)
+            else:
+                mids = (
+                    np.asarray(d["starts"], dtype=np.int64)
+                    + np.asarray(d["ends"], dtype=np.int64)
+                ) // 2
         return chroms, mids
     if isinstance(loci, pd.DataFrame):
         chroms = loci["chrom"].astype(str).to_numpy()
@@ -400,20 +421,21 @@ def calibrate_cuthead_bias_center(
     *,
     negative_ratio: float = 0.25,
     jitter: int = 500,
+    jitter_negatives: bool = True,
     n_peaks: int = 2048,
     seed: int = 0,
     batch_size: int = 128,
-    device: str | torch.device = "cuda",
+    device: str | torch.device | None = None,
     cuthead_pkg_dir: str | None = None,
 ) -> float:
     """Calibrate a deterministic MNase bias centering constant for a legacy
     ``bias_center_mode='batch'`` ``CutHeadV4`` checkpoint using its training loci.
 
-    Samples up to *n_peaks* peak loci (uniformly jittered in ``[-jitter, +jitter]``)
-    plus ``round(n_peaks * negative_ratio)`` negative loci (when *negatives* is
-    given), matching ``43_train_v4.py``'s training batch distribution, and returns
-    ``0.5 * (mean(log_bL) + mean(log_bR))``. Pass the returned float as
-    ``bias_center=`` to ``CutHeadV4Runner`` or ``gvtrack_create_cuthead``.
+    Samples up to *n_peaks* peak loci plus ``round(n_peaks * negative_ratio)``
+    negative loci (when *negatives* is given), jittered uniformly in
+    ``[-jitter, +jitter]``, and returns ``0.5 * (mean(log_bL) + mean(log_bR))``.
+    Pass training-chromosome-filtered DataFrames if your `.npz` files also include
+    validation/test chromosomes. Never mutates an existing runner or model's device.
     """
     import pymisha as pm
     from pymisha import _shared
@@ -424,19 +446,31 @@ def calibrate_cuthead_bias_center(
             "calibrate_cuthead_bias_center())."
         )
 
-    dev = torch.device(device)
-    if dev.type == "cuda" and not torch.cuda.is_available():
-        dev = torch.device("cpu")
-
-    if isinstance(model_or_path, CutHeadV4Runner):
-        model = model_or_path.model
-    elif isinstance(model_or_path, (str, os.PathLike)):
+    if isinstance(model_or_path, (str, os.PathLike)):
+        dev = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+        if dev.type == "cuda" and not torch.cuda.is_available():
+            dev = torch.device("cpu")
         CutHeadV4 = _import_cuthead_v4(cuthead_pkg_dir)
         model = CutHeadV4.load(str(model_or_path), device=str(dev))
+        bias_mod = model.mnase_bias.to(dev)
+        bias_mod.eval()
     else:
-        model = model_or_path
-    model = model.to(dev)
-    model.eval()
+        model = model_or_path.model if isinstance(model_or_path, CutHeadV4Runner) else model_or_path
+        src_bias = model.mnase_bias
+        src_dev = next(src_bias.parameters()).device
+        if device is None:
+            dev = src_dev
+            bias_mod = src_bias
+        else:
+            dev = torch.device(device)
+            if dev.type == "cuda" and not torch.cuda.is_available():
+                dev = torch.device("cpu")
+            # Deep-copy the tiny mnase_bias submodule instead of moving caller's model in-place!
+            if dev != src_dev:
+                bias_mod = copy.deepcopy(src_bias).to(dev)
+                bias_mod.eval()
+            else:
+                bias_mod = src_bias
 
     rng = np.random.default_rng(int(seed))
     p_chroms, p_mids = _load_loci_chroms_mids(peaks)
@@ -457,8 +491,11 @@ def calibrate_cuthead_bias_center(
         if len(n_mids) > 0:
             k_n = min(max(1, int(round(k_p * float(negative_ratio)))), len(n_mids))
             n_idx = rng.choice(len(n_mids), size=k_n, replace=False)
+            sel_n_mids = n_mids[n_idx]
+            if jitter > 0 and jitter_negatives:
+                sel_n_mids = sel_n_mids + rng.integers(-int(jitter), int(jitter) + 1, size=k_n)
             chrom_parts.append(n_chroms[n_idx].astype(object))
-            start_parts.append(n_mids[n_idx] - 1057)
+            start_parts.append(sel_n_mids - 1057)
 
     all_chroms = np.concatenate(chrom_parts)
     all_starts = np.concatenate(start_parts)
@@ -470,8 +507,8 @@ def calibrate_cuthead_bias_center(
     with torch.inference_mode():
         for i in range(0, len(x_np), bs):
             xt = torch.from_numpy(np.ascontiguousarray(x_np[i : i + bs], dtype=np.float32)).to(dev)
-            lbL = model.mnase_bias._raw(xt).float()
-            lbR = model.mnase_bias._raw(xt.flip(dims=(1, 2))).flip(dims=(1,)).float()
+            lbL = bias_mod._raw(xt).float()
+            lbR = bias_mod._raw(xt.flip(dims=(1, 2))).flip(dims=(1,)).float()
             total_sum += float(0.5 * (lbL.sum().item() + lbR.sum().item()))
             total_count += int(lbL.numel())
     return total_sum / max(total_count, 1)
@@ -546,10 +583,28 @@ class CutHeadV4Runner(ModelRunner):
             if not (0 <= self.cond < int(self.model.n_cond)):
                 raise ValueError(f"cond={self.cond} out of range [0, {self.model.n_cond})")
 
-        # MNase bias centering policy for legacy batch-centered checkpoints
+        # MNase bias centering policy: validate bias_center regardless of checkpoint mode
         model_center_mode = getattr(self.model.mnase_bias, "center_mode", "batch")
         self._fixed_bias_mean: float | None = None
         self._requires_bias_center: bool = False
+
+        num_bc: float | None = None
+        if bias_center is not None and bias_center != "batch":
+            num_bc = _coerce_numeric_bias_center(bias_center)
+            if num_bc is None:
+                if bias_center == "auto":
+                    raise ValueError(
+                        "bias_center='auto' was removed in pymisha_nn 0.2.1; pass None "
+                        "(default for bias-invariant heads and newer ema/none checkpoints), "
+                        "a calibrated float from calibrate_cuthead_bias_center(), or 'batch'."
+                    )
+                raise ValueError(
+                    f"Unsupported bias_center={bias_center!r}; expected None, a real number "
+                    "(e.g. from calibrate_cuthead_bias_center()), or 'batch'"
+                )
+            if not np.isfinite(num_bc):
+                raise ValueError(f"bias_center must be finite, got {bias_center!r}")
+
         if model_center_mode == "batch":
             if bias_center is None:
                 self._fixed_bias_mean = None
@@ -564,16 +619,16 @@ class CutHeadV4Runner(ModelRunner):
                     RuntimeWarning,
                     stacklevel=2,
                 )
-            elif isinstance(bias_center, (int, float)) and not isinstance(bias_center, bool):
-                val = float(bias_center)
-                if not np.isfinite(val):
-                    raise ValueError(f"bias_center must be finite, got {bias_center!r}")
-                self._fixed_bias_mean = val
             else:
-                raise ValueError(
-                    f"Unsupported bias_center={bias_center!r}; expected None, float "
-                    "(e.g. from calibrate_cuthead_bias_center()), or 'batch'"
-                )
+                assert num_bc is not None
+                self._fixed_bias_mean = num_bc
+        elif bias_center is not None:
+            warnings.warn(
+                f"CutHeadV4Runner: checkpoint already uses bias_center_mode={model_center_mode!r}; "
+                f"ignoring explicit bias_center={bias_center!r}.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         # Check whether V4Physics.marginal_1d_probs accepts log_R_sharp (newer CutHeadV4)
         phys_sig = inspect.signature(self.model.physics_c[self.cond].marginal_1d_probs)
@@ -1219,10 +1274,15 @@ def gvtrack_create_cuthead(
     """Register one or more biophysical ``CutHeadV4`` virtual tracks sharing one GPU pass."""
     import pymisha as pm
 
-    runner = (
-        model_or_path
-        if isinstance(model_or_path, CutHeadV4Runner)
-        else CutHeadV4Runner(
+    if isinstance(model_or_path, CutHeadV4Runner):
+        if bias_center is not None:
+            raise ValueError(
+                "bias_center cannot be passed to gvtrack_create_cuthead() when passing an "
+                "already-constructed CutHeadV4Runner; set bias_center on CutHeadV4Runner(...) instead."
+            )
+        runner = model_or_path
+    else:
+        runner = CutHeadV4Runner(
             model_or_path,
             cond=cond,
             bias_center=bias_center,
@@ -1230,7 +1290,6 @@ def gvtrack_create_cuthead(
             amp_dtype=amp_dtype,
             cuthead_pkg_dir=cuthead_pkg_dir,
         )
-    )
 
     single_str = isinstance(heads, str)
     head_list = [heads] if single_str else list(heads)
