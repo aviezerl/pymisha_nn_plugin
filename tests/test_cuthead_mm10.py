@@ -1,0 +1,700 @@
+"""End-to-end GPU verification & benchmark of pymisha_nn on real mammalian models.
+
+Strictly READ-ONLY on ~/mm10 (never writes tracks or intervals to ~/mm10).
+
+Models tested:
+1. CutHeadV4.3 single-TF biophysical CNN:
+   KLF5FULL_v4_3_K64_s0/best.pt
+2. CutHeadV4.4 (coop=True) & CutHeadV4.2 (nuc=True):
+   KLF5FULL_v4_4_coop_s0/KLF5FULL_v4_4_coop.best.pt & KLF5FULL_v4_2_K64_nuc_s0/best.pt
+3. Cherimoya 0.3.1 1D CNN:
+   KLF5FULL_pooled.torch
+
+Verifies:
+- Exact numerical parity vs CutHeadV4.predict_tracks(ohe) across 7 heads
+- Shared-pass GPU cache (7 heads over 128 peaks -> 1 forward pass)
+- Live biological correlation via pm.gcor against real KLF5FULL ChEC-seq in ~/mm10
+- Live gscreen / gsummary / gquantiles on CutHeadV4 biophysical tracks (G, P_motif, O)
+- Tiled vs Window numerical parity AND throughput benchmark on a 100 kb chr3 locus
+- Live GPU variant scoring / ISM via pm.gextract_variants on a top KLF5 generator site
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+import torch
+
+try:
+    import pytest
+except ImportError:  # pragma: no cover
+    class _DummyPytest:
+        @staticmethod
+        def fixture(*args, **kwargs):
+            return lambda fn: fn
+
+        @staticmethod
+        def skip(msg: str) -> None:
+            raise RuntimeError(f"SKIP: {msg}")
+
+    pytest = _DummyPytest()  # type: ignore[assignment]
+
+import pymisha as pm
+import pymisha_nn as pmnn
+
+MM10_DB = "/home/labs/barkailab/vovam/mm10"
+VPLOT_DIR = "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/vplot2d"
+KLF5_V43_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_3_K64_s0/best.pt")
+KLF5_V44_COOP_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_4_coop_s0/KLF5FULL_v4_4_coop.best.pt")
+KLF5_V42_NUC_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_2_K64_nuc_s0/best.pt")
+KLF5_EVAL_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_own_eval.npz")
+KLF5_CHERI_CKPT = (
+    "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/"
+    "cheri031/pooled/KLF5FULL_pooled/KLF5FULL_pooled.torch"
+)
+OBS_KLF5_TRACK = "nmumg.chec.klf.bw20bin.repeats.klf5full_1"
+
+
+@pytest.fixture(scope="module")
+def device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+@pytest.fixture(scope="module")
+def mm10_session():
+    if not os.path.isdir(MM10_DB):
+        pytest.skip(f"mm10 misha DB not found at {MM10_DB}")
+    pm.gsetroot(MM10_DB)
+    pm.CONFIG["multitasking"] = False
+    pm.CONFIG["max_data_size"] = 50_000_000
+    pmnn.install(pm)
+    yield pm
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+
+
+def _load_klf5_test_peaks() -> pd.DataFrame:
+    """Load held-out chr1/chr3/chr6 KLF5FULL test peaks as 300 bp centered intervals."""
+    if not os.path.exists(KLF5_EVAL_NPZ):
+        pytest.skip(f"Missing {KLF5_EVAL_NPZ}")
+    d = np.load(KLF5_EVAL_NPZ, allow_pickle=True)
+    chroms = np.asarray(d["chroms"]).astype(str)
+    mids = np.asarray(d["mids"], dtype=np.int64)
+    keep = np.isin(chroms, ["chr1", "chr3", "chr6"])
+    chroms = chroms[keep]
+    mids = mids[keep]
+    # Pick 128 evenly spaced held-out peaks across chr1/chr3/chr6
+    step = max(1, len(mids) // 128)
+    idx = np.arange(0, len(mids), step)[:128]
+    return pd.DataFrame({
+        "chrom": chroms[idx],
+        "start": mids[idx] - 150,
+        "end":   mids[idx] + 150,
+    }).reset_index(drop=True)
+
+
+@pytest.fixture(scope="module")
+def klf5_test_peaks() -> pd.DataFrame:
+    return _load_klf5_test_peaks()
+
+
+def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks, device):
+    if not os.path.exists(KLF5_V43_CKPT):
+        pytest.skip(f"Checkpoint not found: {KLF5_V43_CKPT}")
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    heads = ("log1p_count", "G", "P_motif", "O", "A", "log_beta_L", "prob_left")
+    runner, vnames = pmnn.gvtrack_create_cuthead(
+        "klf5",
+        KLF5_V43_CKPT,
+        heads=heads,
+        device=device,
+        batch_size=128,
+        tiled=False,
+    )
+
+    runner.reset_stats()
+    df = pm.gextract(
+        vnames,
+        intervals=klf5_test_peaks,
+        iterator=klf5_test_peaks,
+        colnames=list(heads),
+        progress=False,
+    )
+    assert df is not None and len(df) == len(klf5_test_peaks)
+    # 128 peaks, batch_size=128, 7 heads -> EXACTLY 1 forward pass!
+    assert runner.n_forward_passes == 1, f"Expected 1 shared GPU pass, got {runner.n_forward_passes}"
+
+    df_ord = df.sort_values("intervalID").reset_index(drop=True)
+
+    # Independent direct call to CutHeadV4.predict_tracks on the exact same windows
+    mids = (klf5_test_peaks["start"].to_numpy() + klf5_test_peaks["end"].to_numpy()) // 2
+    ohe = pmnn.extract_seq_windows_onehot(
+        pm, klf5_test_peaks["chrom"].to_numpy(), mids - 1057, 2114
+    )
+    ref = runner.model.predict_tracks(ohe, c=0)
+
+    # 300 bp peak around center maps to [350:650] of the 1000 bp output window.
+    # Under default bias_center="auto", all bias-invariant heads match predict_tracks()
+    # exactly, while bias-dependent heads (log_beta_L/R, lam_int, prob_left/right,
+    # log_phys_rate) use a frozen 7-mer centering constant and are 100% batch-independent.
+    assert runner.fixed_bias_mean is not None and np.isfinite(runner.fixed_bias_mean)
+    np.testing.assert_allclose(df_ord["log1p_count"].to_numpy(), ref["log1p_count"], rtol=1e-5, atol=1e-5)
+    for h in ("G", "P_motif", "O", "A"):
+        ref_mean = ref[h][:, 350:650].mean(axis=1)
+        np.testing.assert_allclose(df_ord[h].to_numpy(), ref_mean, rtol=1e-5, atol=1e-5)
+
+    # Batch-independence check across peak batch vs bg batch vs single-locus padded query
+    from pymisha_nn.engine import _predict_windows_padded
+
+    ohe_bg = pmnn.extract_seq_windows_onehot(
+        pm, klf5_test_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114
+    )
+    bheads = ["log_beta_L", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
+    o_pk = runner.predict_windows(ohe[:128], bheads)
+    o_bg = runner.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
+    o_one = _predict_windows_padded(runner, ohe[:1], bheads, batch_size=128, rc_average=False)
+    for h in bheads:
+        # Peak-batch vs bg-batch run at identical batch size (128): must match to ~0!
+        dab = float(np.max(np.abs(o_pk[h][0] - o_bg[h][0])))
+        dac = float(np.max(np.abs(o_pk[h][0] - o_one[h][0])))
+        # log_beta_L has zero backbone dependence (pure 7-mer CNN); physics heads see tiny
+        # CheriBlock bf16 bucket difference (~2e-4) between batch=32 and batch=128.
+        tol_bg = 1e-5 if h == "log_beta_L" else 1e-4
+        tol_one = 1e-5 if h == "log_beta_L" else 5e-3
+        assert dab < tol_bg, f"Batch dependence on {h}: peak-vs-bg diff={dab:.3e}"
+        assert dac < tol_one, f"Single-locus dependence on {h}: peak-vs-padded1 diff={dac:.3e}"
+    print(
+        f"\n[PARITY + BATCH-INDEP OK] CutHeadV4.3 7 heads over {len(klf5_test_peaks)} mm10 peaks "
+        f"(1 GPU pass; frozen bias_mean={runner.fixed_bias_mean:.4f}, batch-indep verified!)"
+    )
+
+    # Explicit legacy bias_center="batch" reproduces predict_tracks() on log_beta_L & prob_left
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        _, vnames_leg = pmnn.gvtrack_create_cuthead(
+            "klf5_leg",
+            runner.model,
+            heads=("log_beta_L", "prob_left"),
+            bias_center="batch",
+            device=device,
+            batch_size=128,
+            tiled=False,
+        )
+    assert any(issubclass(w.category, RuntimeWarning) for w in rec)
+    df_leg = pm.gextract(
+        vnames_leg,
+        intervals=klf5_test_peaks,
+        iterator=klf5_test_peaks,
+        colnames=["log_beta_L", "prob_left"],
+        progress=False,
+    ).sort_values("intervalID").reset_index(drop=True)
+    np.testing.assert_allclose(df_leg["log_beta_L"].to_numpy(), ref["log_beta_L"][:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(df_leg["prob_left"].to_numpy(), ref["prob_2d"].sum(axis=1)[:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
+
+
+def test_cuthead_v43_live_biological_correlation_and_verbs(mm10_session, klf5_test_peaks, device):
+    """Live gcor, gscreen, gsummary, gquantiles against real KLF5FULL ChEC-seq in ~/mm10."""
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    runner, vnames = pmnn.gvtrack_create_cuthead(
+        "klf5",
+        KLF5_V43_CKPT,
+        heads=("log1p_count", "G", "P_motif", "O"),
+        device=device,
+        batch_size=128,
+        tiled=False,
+    )
+    assert pm.gtrack_exists(OBS_KLF5_TRACK), f"Missing {OBS_KLF5_TRACK} in ~/mm10"
+    pm.gvtrack_create("obs_klf5_sum", OBS_KLF5_TRACK, func="sum", sshift=-350, eshift=350)
+
+    # Build combined peaks + flanking background regions to test strong signal ranking
+    neg_iv = klf5_test_peaks.assign(
+        start=klf5_test_peaks["start"] + 15_000,
+        end=klf5_test_peaks["end"] + 15_000,
+    )
+    neg_iv = pm.gintervals_force_range(neg_iv)
+    both = pd.concat([klf5_test_peaks, neg_iv], ignore_index=True)
+
+    cor = pm.gcor(
+        "klf5_log1p_count",
+        "np.log1p(np.where(np.isnan(obs_klf5_sum), 0, obs_klf5_sum))",
+        intervals=both,
+        iterator=both,
+    )
+    r_val = float(np.asarray(cor).ravel()[0])
+    print(f"\n[BIO CORR] Live pm.gcor(CutHeadV4.3 log1p_count vs observed KLF5FULL ChEC) = {r_val:.4f} (n={len(both)})")
+    assert r_val > 0.65, f"Expected strong positive correlation with observed KLF5FULL ChEC, got {r_val:.4f}"
+
+    # Verify gsummary, gquantiles, gscreen on live CutHeadV4 tracks
+    summ = pm.gsummary("klf5_G", intervals=klf5_test_peaks, iterator=klf5_test_peaks)
+    assert summ["Total intervals"] == len(klf5_test_peaks) and summ["Max"] > 0.0
+
+    q = pm.gquantiles("klf5_G", percentiles=[0.5, 0.9], intervals=klf5_test_peaks, iterator=klf5_test_peaks)
+    q_vals = np.asarray(q, dtype=float).ravel()
+    hits = pm.gscreen(f"klf5_G > {q_vals[0]:.6f} & klf5_O > 0.1", intervals=klf5_test_peaks, iterator=klf5_test_peaks)
+    assert hits is not None and len(hits) > 0
+    print(f"[VERBS OK] gsummary max G={summ['Max']:.4f}, q50/q90=({q_vals[0]:.4f}, {q_vals[1]:.4f}), gscreen hits={len(hits)}")
+
+
+def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_test_peaks, device):
+    """Verify exact shift-equivariant tiling on backbone-free CutHeadV4 heads,
+    tiled='auto' safety for backbone heads (CheriBlock (L,C) LayerNorm), and
+    steady-state GPU throughput on 200 kb at 1 bp resolution."""
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+
+    chr3_peaks = klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]
+    mid0 = int((chr3_peaks["start"].iloc[0] + chr3_peaks["end"].iloc[0]) // 2)
+    s0 = (mid0 - 5000) // 20 * 20
+    parity_scope = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
+
+    # 1. Strictly shift-equivariant heads: exact parity between window & tiled mode!
+    exact_heads = ("G_local", "occ_dna_max", "occ_dna:0", "log_beta_L_raw", "log_beta_R_raw")
+    r_win, v_win = pmnn.gvtrack_create_cuthead(
+        "ew", KLF5_V43_CKPT, heads=exact_heads, device=device, batch_size=128, tiled=False,
+    )
+    r_tile, v_tile = pmnn.gvtrack_create_cuthead(
+        "et", r_win.model, heads=exact_heads, device=device, batch_size=128, tiled="auto", tile_size=32768,
+    )
+
+    # Warmup GPU once before timing
+    _ = pm.gextract(v_tile[:1], intervals=parity_scope.assign(end=s0 + 100), iterator=20, progress=False)
+    pmnn.clear_model_cache()
+    r_win.reset_stats()
+    r_tile.reset_stats()
+
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    df_win = pm.gextract(v_win, intervals=parity_scope, iterator=20, colnames=list(exact_heads), progress=False)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    dt_win = time.perf_counter() - t0
+
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    df_tile = pm.gextract(v_tile, intervals=parity_scope, iterator=20, colnames=list(exact_heads), progress=False)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    dt_tile = time.perf_counter() - t0
+
+    assert len(df_win) == 500 and len(df_tile) == 500
+    assert r_tile.n_tiles_scored == 1 and r_tile.n_forward_passes == 1
+    assert r_win.n_forward_passes == 4
+    print(f"\n[EXACT TILED vs WINDOW @ 10 kb, 500 bins (20 bp), 5 shift-equivariant heads]")
+    print(f"  Window mode: {dt_win*1000:.1f} ms ({r_win.n_forward_passes} passes)")
+    print(f"  Tiled  mode: {dt_tile*1000:.1f} ms ({r_tile.n_forward_passes} pass) -> {dt_win / max(dt_tile, 1e-6):.1f}x faster")
+
+    for h in exact_heads:
+        a = df_win[h].to_numpy()
+        b = df_tile[h].to_numpy()
+        mad = float(np.max(np.abs(a - b)))
+        corr = float(np.corrcoef(a, b)[0, 1]) if np.std(a) > 1e-12 else 1.0
+        print(f"  head={h:<16s}  r={corr:.6f}  max_abs_diff={mad:.2e}")
+        assert corr > 0.99999, f"Head {h} tiled vs window corr={corr}"
+        assert mad < 1e-4, f"Head {h} tiled vs window max_abs_diff={mad}"
+
+    # 2. Verify tiled="auto" stays in exact window mode for backbone heads (CheriBlock (L,C) LayerNorm!)
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    r_auto, v_auto = pmnn.gvtrack_create_cuthead(
+        "auto_bb", r_win.model, heads=("log1p_count", "O", "G"), device=device, batch_size=64, tiled="auto",
+    )
+    small_scope = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 1000]})
+    df_auto = pm.gextract(v_auto, intervals=small_scope, iterator=20, colnames=["cnt", "O", "G"], progress=False)
+    assert len(df_auto) == 50
+    assert r_auto.n_tiles_scored == 0 and r_auto.n_windows_scored == 50
+    print("[SAFETY OK] tiled='auto' kept backbone heads in exact 2114bp window mode (no CheriBlock LayerNorm drift)")
+
+    # 3. Steady-state 1 bp throughput benchmark: 200 kb × 5 exact shift-equivariant heads = 1,000,000 values!
+    bench_scope = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 200_000]})
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    r_bench, v_bench = pmnn.gvtrack_create_cuthead(
+        "b", r_win.model, heads=exact_heads, device=device, tiled="auto", tile_size=32768,
+    )
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    df_1bp = pm.gextract(v_bench, intervals=bench_scope, iterator=1, colnames=list(exact_heads), progress=False)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    dt_1bp = time.perf_counter() - t0
+    assert len(df_1bp) == 200_000
+    print(
+        f"[THROUGHPUT 1 bp EXACT] 200 kb × 5 heads (1,000,000 values) in "
+        f"{dt_1bp:.3f} s ({200_000 / dt_1bp:,.0f} bp/s, {r_bench.n_tiles_scored} tiles)"
+    )
+
+    # 4. Warm steady-state window throughput for full CutHeadV4.3 (all 5 biophysical heads across 512 peaks)
+    # Build 512 intervals by repeating held-out peaks (distinct coords via small offset)
+    p512 = pd.concat([klf5_test_peaks.assign(start=klf5_test_peaks["start"] + k * 2, end=klf5_test_peaks["end"] + k * 2) for k in range(4)], ignore_index=True)
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    r_wbench, v_wbench = pmnn.gvtrack_create_cuthead(
+        "wb", r_win.model, heads=("log1p_count", "G", "P_motif", "O", "A"),
+        device=device, batch_size=128, tiled=False,
+    )
+    # Warmup 1 batch of 128 so Triton kernel for L=2114 is compiled
+    _ = pm.gextract(v_wbench, intervals=klf5_test_peaks, iterator=klf5_test_peaks, progress=False)
+    pmnn.clear_model_cache()
+    r_wbench.reset_stats()
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    df_512 = pm.gextract(v_wbench, intervals=p512, iterator=p512, colnames=["cnt", "G", "P", "O", "A"], progress=False)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    dt_512 = time.perf_counter() - t0
+    assert len(df_512) == 512 and r_wbench.n_forward_passes == 4
+    print(
+        f"[THROUGHPUT FULL V4.3 WARM] 512 peaks × 5 heads (backbone+bank+physics) in "
+        f"{dt_512:.3f} s ({512 / dt_512:,.0f} loci/s, {r_wbench.n_forward_passes} GPU batches)"
+    )
+
+
+def test_cuthead_v43_gextract_variants_ism(mm10_session, klf5_test_peaks, device):
+    """Live single-base ISM via pm.gextract_variants() on a top KLF5 generator summit."""
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    runner, _ = pmnn.gvtrack_create_cuthead(
+        "klf5", KLF5_V43_CKPT, heads=("G",), device=device, batch_size=128, tiled=False,
+    )
+    # Find the highest-G held-out peak, then locate its exact 1 bp G summit
+    df = pm.gextract("klf5_G", intervals=klf5_test_peaks, iterator=klf5_test_peaks, colnames=["G"], progress=False)
+    top_row = df.loc[df["G"].idxmax()]
+    top_iv = pd.DataFrame({"chrom": [top_row["chrom"]], "start": [int(top_row["start"])], "end": [int(top_row["end"])]})
+
+    # Get exact 1 bp G profile across the top peak using exact 2114bp window mode
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    pmnn.gvtrack_create_cuthead("klf5", runner.model, heads=("G",), device=device, batch_size=128, tiled=False)
+    prof = pm.gextract("klf5_G", intervals=top_iv, iterator=1, colnames=["G"], progress=False)
+    summit = int(prof.loc[prof["G"].idxmax(), "start"])
+    summit_iv = pd.DataFrame({"chrom": [top_row["chrom"]], "start": [summit], "end": [summit + 1]})
+
+    # Run +/-8 bp saturation ISM directly through pymisha's gextract_variants!
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    runner_ism, _ = pmnn.gvtrack_create_cuthead(
+        "klf5", KLF5_V43_CKPT, heads="G", device=device, batch_size=128,
+        tiled=False, variant_reach=8,
+    )
+    ism = pm.gextract_variants("klf5", intervals=summit_iv, iterator=summit_iv)
+    assert ism is not None and len(ism) == 17 * 3
+    delta = (ism["klf5.alt"] - ism["klf5.ref"]).to_numpy()
+    min_delta = float(np.min(delta))
+    ref_g = float(ism["klf5.ref"].iloc[0])
+    print(
+        f"\n[VARIANT ISM] Top KLF5 summit {top_row['chrom']}:{summit} ref G={ref_g:.4f}, "
+        f"strongest single-base disruption delta={min_delta:.4f} ({len(ism)} mutations)"
+    )
+    # Disrupting the KLF5 motif core should substantially reduce G
+    assert min_delta < -0.1 * ref_g
+
+    # Exact manual parity check on the strongest-effect mutation
+    worst = ism.iloc[int(np.argmin(delta))]
+    ohe_ref = pmnn.extract_seq_windows_onehot(
+        pm, np.array([top_row["chrom"]], dtype=object), np.array([summit - 1057], dtype=np.int64), 2114
+    )
+    base_map = {"A": 0, "C": 1, "G": 2, "T": 3}
+    ohe_alt = ohe_ref.copy()
+    rel = int(worst["pos"]) - (summit - 1057)
+    ohe_alt[0, :, rel] = 0.0
+    ohe_alt[0, base_map[worst["alt"]], rel] = 1.0
+    manual_alt = float(runner_ism.model.predict_tracks(ohe_alt, c=0)["G"][0, 500])
+    # CheriBlock's CUDA inference megakernel uses bf16 MLP weights internally (documented ~2.5e-4 diff across batch sizes)
+    np.testing.assert_allclose(worst["klf5.alt"], manual_alt, rtol=1e-4, atol=1e-4)
+
+
+def test_cuthead_multicond_and_cherimoya(mm10_session, klf5_test_peaks, device):
+    """Verify CutHeadV4.4 (coop=True), CutHeadV4.2 (nuc=True), AND Cherimoya 0.3.1."""
+    sub_iv = klf5_test_peaks.iloc[:32].reset_index(drop=True)
+
+    # 1. CutHeadV4.4 with thermodynamic cooperativity (coop=True)
+    if os.path.exists(KLF5_V44_COOP_CKPT):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        r_coop, v_coop = pmnn.gvtrack_create_cuthead(
+            "v44", KLF5_V44_COOP_CKPT, heads=("log1p_count", "G", "P_motif", "O"),
+            device=device, batch_size=32, tiled=False,
+        )
+        assert r_coop.model.coop is True
+        df_coop = pm.gextract(v_coop, intervals=sub_iv, iterator=sub_iv, colnames=["cnt", "G", "P", "O"], progress=False)
+        assert len(df_coop) == 32 and r_coop.n_forward_passes == 1
+        assert np.all(np.isfinite(df_coop[["cnt", "G", "P", "O"]].to_numpy()))
+        print(f"\n[V4.4 COOP OK] KLF5FULL_v4_4_coop (coop=True) scored cleanly in 1 GPU pass")
+
+    # 2. CutHeadV4.2 with nucleosome protection head (nuc=True, P_nuc > 0)
+    if os.path.exists(KLF5_V42_NUC_CKPT):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        r_nuc, v_nuc = pmnn.gvtrack_create_cuthead(
+            "v42n", KLF5_V42_NUC_CKPT, heads=("P_motif", "P_nuc", "P"),
+            device=device, batch_size=32, tiled=False,
+        )
+        assert r_nuc.model.nuc is True
+        df_nuc = pm.gextract(v_nuc, intervals=sub_iv, iterator=sub_iv, colnames=["Pm", "Pn", "P"], progress=False)
+        assert len(df_nuc) == 32 and r_nuc.n_forward_passes == 1
+        assert float(df_nuc["Pn"].max()) > 0.0
+        print(f"[V4.2 NUC OK] KLF5FULL_v4_2_nuc (nuc=True) max P_nuc={df_nuc['Pn'].max():.4f}")
+
+    # 3. Cherimoya 0.3.1 checkpoint (KLF5FULL_pooled.torch) + live correlation with observed ChEC
+    if os.path.exists(KLF5_CHERI_CKPT):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        rc, v_ch = pmnn.gvtrack_create_cherimoya(
+            "cheri_klf5", KLF5_CHERI_CKPT, heads=("count", "profile_counts"),
+            device=device, batch_size=32,
+        )
+        df_ch = pm.gextract(
+            v_ch, intervals=sub_iv, iterator=sub_iv, colnames=["cnt", "prof_sum"], progress=False,
+        )
+        assert len(df_ch) == 32 and rc.n_forward_passes == 1
+        assert np.all(np.isfinite(df_ch[["cnt", "prof_sum"]].to_numpy()))
+        print(f"[CHERIMOYA 0.3.1 OK] KLF5FULL_pooled scored cleanly (1 pass for count + profile_counts)")
+
+
+def test_cuthead_v43_stitched_parity_and_1mb_benchmark(mm10_session, klf5_test_peaks, device):
+    """Benchmark & verify strided 2114 bp window stitching + bf16 on CutHeadV4.3 & Cherimoya.
+
+    1. Accuracy on 10 kb chr3 (500 bins @ 20 bp) vs exact per-bin 2114 bp window mode:
+       compares S=500 linear, S=500 crop, S=1000 crop, and S=500 linear bf16.
+    2. Full 1 Mb chr3 dense throughput benchmark across ALL 5 CutHeadV4.3 heads
+       (log1p_count, G, P_motif, O, A) at 20 bp (50k bins) AND 1 bp (1,000,000 bins).
+    3. Cherimoya 0.3.1 stitched parity on 10 kb chr3.
+    """
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+
+    chr3_peaks = klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]
+    mid0 = int((chr3_peaks["start"].iloc[0] + chr3_peaks["end"].iloc[0]) // 2)
+    s0 = (mid0 - 5000) // 20 * 20
+    scope_10k = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
+    heads = ("log1p_count", "G", "P_motif", "O", "A")
+
+    # Load model once and reuse across configs
+    r_ref, v_ref = pmnn.gvtrack_create_cuthead(
+        "ref", KLF5_V43_CKPT, heads=heads, device=device, batch_size=256, tiled=False,
+    )
+    shared_model = r_ref.model
+
+    # Warmup Triton buckets (32 and 256) for fp32 before timing baseline & stitched parity
+    _ = pm.gextract(v_ref, intervals=scope_10k.assign(end=s0 + 200), iterator=20, progress=False)
+    _ = pm.gextract(v_ref, intervals=scope_10k.assign(end=s0 + 5120), iterator=20, progress=False)
+    pmnn.clear_model_cache()
+    r_ref.reset_stats()
+
+    if device == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    df_ref = pm.gextract(v_ref, intervals=scope_10k, iterator=20, colnames=list(heads), progress=False)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    dt_ref = time.perf_counter() - t0
+
+    print(f"\n[STITCHED PARITY @ 10 kb chr3, 500 bins (20 bp), 5 full CutHeadV4.3 heads]")
+    print(f"  Exact per-bin window baseline: {dt_ref*1000:.1f} ms ({r_ref.n_windows_scored} windows)")
+
+    configs = [
+        ("s500_lin_fp32",  500, "linear", None,   256),
+        ("s500_crop_fp32", 500, "crop",   None,   256),
+        ("s1000_crop_fp32", 1000, "crop", None,   256),
+        ("s500_lin_bf16",  500, "linear", "bf16", 256),
+    ]
+
+    for tag, stride, blend, amp, bs in configs:
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        r_st, v_st = pmnn.gvtrack_create_cuthead(
+            tag, shared_model, heads=heads, device=device, amp_dtype=amp,
+            batch_size=bs, tiled="stitch", stitch_stride=stride, stitch_blend=blend,
+        )
+        # Warmup once when switching to bf16
+        if amp is not None:
+            _ = pm.gextract(v_st, intervals=scope_10k.assign(end=s0 + 200), iterator=20, progress=False)
+            pmnn.clear_model_cache()
+            r_st.reset_stats()
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        df_st = pm.gextract(v_st, intervals=scope_10k, iterator=20, colnames=list(heads), progress=False)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        dt_st = time.perf_counter() - t0
+
+        corrs = {}
+        for h in heads:
+            a = df_ref[h].to_numpy()
+            b = df_st[h].to_numpy()
+            corrs[h] = float(np.corrcoef(a, b)[0, 1]) if np.std(a) > 1e-12 else 1.0
+        corr_str = "  ".join(f"{h}={corrs[h]:.4f}" for h in heads)
+        print(
+            f"  {tag:<16s}: {dt_st*1000:5.1f} ms ({r_st.n_windows_scored:2d} win, "
+            f"{dt_ref / max(dt_st, 1e-6):5.1f}x faster) | r: {corr_str}"
+        )
+        assert r_st.n_stitch_spans == 1
+        # S=500 linear should closely track exact per-bin evaluation across all 5 heads
+        if tag in ("s500_lin_fp32", "s500_lin_bf16"):
+            for h in ("G", "P_motif", "O", "A"):
+                assert corrs[h] > 0.99, f"{tag} head {h} corr={corrs[h]:.4f}"
+            assert corrs["log1p_count"] > 0.97, f"{tag} log1p_count corr={corrs['log1p_count']:.4f}"
+
+    # 2. Full 1 Mb chr3 dense throughput benchmarks (20 bp & 1 bp, fp32 vs bf16, bs=256 vs 512)
+    scope_1mb = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 1_000_000]})
+    print("\n[1 Mb chr3 DENSE BENCHMARK × 5 FULL CutHeadV4.3 HEADS (log1p_count, G, P_motif, O, A)]")
+    bench_cfgs = [
+        ("20bp S=500  lin  fp32 bs=256", 20,  500, "linear", None,   256),
+        ("20bp S=500  lin  bf16 bs=256", 20,  500, "linear", "bf16", 256),
+        ("20bp S=500  lin  bf16 bs=512", 20,  500, "linear", "bf16", 512),
+        ("20bp S=1000 crop bf16 bs=512", 20, 1000, "crop",   "bf16", 512),
+        (" 1bp S=500  lin  bf16 bs=512",  1,  500, "linear", "bf16", 512),
+        (" 1bp S=1000 crop bf16 bs=512",  1, 1000, "crop",   "bf16", 512),
+    ]
+    for label, it_step, stride, blend, amp, bs in bench_cfgs:
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        r_b, v_b = pmnn.gvtrack_create_cuthead(
+            "bm", shared_model, heads=heads, device=device, amp_dtype=amp,
+            batch_size=bs, tiled="stitch", stitch_stride=stride, stitch_blend=blend,
+        )
+        # Warmup Triton kernel for exact batch bucket `bs` before measuring steady-state throughput
+        _ = r_b.predict_windows(np.zeros((bs, 4, 2114), dtype=np.float32), ["log1p_count"])
+        pmnn.clear_model_cache()
+        r_b.reset_stats()
+
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        df_b = pm.gextract(v_b, intervals=scope_1mb, iterator=it_step, colnames=list(heads), progress=False)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        expected_rows = 1_000_000 // it_step
+        assert len(df_b) == expected_rows
+        mm10_min = (2725.0 * dt) / 60.0  # projected 2.725 Gb mm10 genome on 1 GPU
+        print(
+            f"  {label}: {dt:5.3f} s | {r_b.n_windows_scored:4d} win "
+            f"({r_b.n_windows_scored / dt:6.0f} win/s) | {1e6 / dt / 1e6:.2f} Mb/s "
+            f"| proj mm10: {mm10_min:4.1f} min"
+        )
+
+    # 3. Cherimoya 0.3.1 stitched parity on 10 kb chr3
+    if os.path.exists(KLF5_CHERI_CKPT):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        rc_ref, vc_ref = pmnn.gvtrack_create_cherimoya(
+            "ch_ref", KLF5_CHERI_CKPT, heads=("count", "profile_counts"),
+            device=device, batch_size=256, tiled=False,
+        )
+        rc_st, vc_st = pmnn.gvtrack_create_cherimoya(
+            "ch_st", rc_ref.model, heads=("count", "profile_counts"),
+            device=device, batch_size=256, tiled="stitch", stitch_stride=500, stitch_blend="linear",
+        )
+        df_c_ref = pm.gextract(vc_ref, intervals=scope_10k, iterator=20, colnames=["cnt", "prof"], progress=False)
+        df_c_st = pm.gextract(vc_st, intervals=scope_10k, iterator=20, colnames=["cnt", "prof"], progress=False)
+        r_cnt = float(np.corrcoef(df_c_ref["cnt"], df_c_st["cnt"])[0, 1])
+        r_prof = float(np.corrcoef(df_c_ref["prof"], df_c_st["prof"])[0, 1])
+        print(
+            f"\n[CHERIMOYA 0.3.1 STITCHED @ 10 kb, 20 bp] "
+            f"{rc_st.n_windows_scored} vs {rc_ref.n_windows_scored} windows | "
+            f"r(count)={r_cnt:.4f}, r(profile_counts)={r_prof:.4f}"
+        )
+        assert r_cnt > 0.97 and r_prof > 0.98
+
+
+def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_test_peaks, device):
+    """Verify review fixes on real CutHeadV4.3 + mm10:
+    1. Off-grid (+7 bp) 40 kb multi-chunk invariance between gextract and gsummary
+       for both S=500 linear and S=1000 crop (no chunk-boundary drift!).
+    2. gextract_variants on tiled='stitch' vtracks matches tiled=False ref & alt
+       identically (with uniform batch bucketing eliminating 32-vs-128 noise).
+    3. Active-head filtering + cache cleanup on exit (registering G + A and querying
+       only G leaves _SHARED_CACHE empty).
+    """
+    from pymisha_nn import engine as _eng
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    r0, _ = pmnn.gvtrack_create_cuthead("tmp", KLF5_V43_CKPT, heads=("G",), device=device, tiled=False)
+    model = r0.model
+
+    chr3_peaks = klf5_test_peaks[klf5_test_peaks["chrom"] == "chr3"]
+    mid0 = int((chr3_peaks["start"].iloc[0] + chr3_peaks["end"].iloc[0]) // 2)
+    s0 = (mid0 - 5000) // 20 * 20
+
+    # 1. Off-grid (+7 bp) 40 kb multi-chunk invariance (2000 bins -> 2 pymisha chunks)
+    for blend, stride in (("linear", 500), ("crop", 1000)):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        _, vts = pmnn.gvtrack_create_cuthead(
+            "ci", model, heads=("G", "O", "log1p_count"), device=device, batch_size=256,
+            tiled="stitch", stitch_stride=stride, stitch_blend=blend,
+        )
+        start = s0 + 7
+        end = start + 40_000
+        scope = pd.DataFrame({"chrom": ["chr3"], "start": [start], "end": [end]})
+        full = pm.gextract(vts, intervals=scope, iterator=20, colnames=["G", "O", "cnt"], progress=False)
+        assert len(_eng._SHARED_CACHE) == 0, "Shared cache must be cleared on query exit"
+        b = int(full["start"].iloc[1000])
+        part = pm.gextract(
+            vts, intervals=pd.DataFrame({"chrom": ["chr3"], "start": [b], "end": [end]}),
+            iterator=20, colnames=["G", "O", "cnt"], progress=False,
+        )
+        f2 = full.iloc[1000:].reset_index(drop=True)
+        dG = float(np.max(np.abs(f2["G"].to_numpy() - part["G"].to_numpy())))
+        dc = float(np.max(np.abs(f2["cnt"].to_numpy() - part["cnt"].to_numpy())))
+        summ = pm.gsummary("ci_G", intervals=scope, iterator=20)
+        sum_diff = abs(float(summ["Sum"]) - float(full["G"].sum()))
+        print(
+            f"\n[CHUNK INVARIANCE {blend} S={stride} +7bp] "
+            f"max|dG|={dG:.2e}, max|dlog1p_count|={dc:.2e}, |gsummary-gextract sum|={sum_diff:.2e}"
+        )
+        # CheriBlock Triton bf16 bucket difference (32 vs 256) is <= ~3e-4; pre-fix drift was 0.58!
+        assert dG < 5e-4, f"{blend} S={stride} chunk dG too large: {dG}"
+        assert dc < 2e-3, f"{blend} S={stride} chunk dlog1p_count too large: {dc}"
+        assert sum_diff < 2e-2, f"{blend} S={stride} gsummary drift: {sum_diff}"
+
+    # 2. gextract_variants on stitched CutHeadV4.3 vtracks matches tiled=False identically!
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    pmnn.gvtrack_create_cuthead("gw", model, heads="G", device=device, tiled=False)
+    g = pm.gextract("gw", intervals=klf5_test_peaks, iterator=klf5_test_peaks, colnames=["G"], progress=False)
+    row = g.loc[g["G"].idxmax()]
+    m = int((row["start"] + row["end"]) // 2)
+    summit_iv = pd.DataFrame({"chrom": [row["chrom"]], "start": [m], "end": [m + 1]})
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    pmnn.gvtrack_create_cuthead("iw", model, heads="G", device=device, batch_size=128, tiled=False, variant_reach=3)
+    ism_w = pm.gextract_variants("iw", intervals=summit_iv, iterator=summit_iv).sort_values(["pos", "alt"]).reset_index(drop=True)
+    for blend, stride in (("crop", 1000), ("linear", 500)):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        pmnn.gvtrack_create_cuthead(
+            "ist", model, heads="G", device=device, batch_size=128,
+            tiled="stitch", stitch_stride=stride, stitch_blend=blend, variant_reach=3,
+        )
+        ism_s = pm.gextract_variants("ist", intervals=summit_iv, iterator=summit_iv).sort_values(["pos", "alt"]).reset_index(drop=True)
+        dref = float(np.max(np.abs(ism_s["ist.ref"].to_numpy() - ism_w["iw.ref"].to_numpy())))
+        dalt = float(np.max(np.abs(ism_s["ist.alt"].to_numpy() - ism_w["iw.alt"].to_numpy())))
+        print(f"[VARIANT STITCH LOCK {blend} S={stride}] max|dref|={dref:.2e}, max|dalt|={dalt:.2e}")
+        assert dref < 1e-6 and dalt < 1e-6
+
+    # 3. Active-head filtering on CutHeadV4.3: register G + A, query only G -> cache cleared
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    pmnn.gvtrack_create_cuthead("ah", model, heads=("G", "A"), device=device, batch_size=32, tiled=False)
+    _ = pm.gextract("ah_G", intervals=klf5_test_peaks.iloc[:8], iterator=klf5_test_peaks.iloc[:8], progress=False)
+    assert len(_eng._SHARED_CACHE) == 0

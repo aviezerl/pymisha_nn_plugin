@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pymisha-nn"
+version = "0.2.0"
+description = "Live GPU PyTorch CNN virtual tracks and stitched genome scanners for pymisha"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "torch",
+    # Hooks pymisha's internal vtrack/variant dispatch; tested on pymisha 0.14–0.27.
+    "pymisha>=0.14,<0.30",
+]
+
+[tool.setuptools.packages.find]
+include = ["pymisha_nn*"]

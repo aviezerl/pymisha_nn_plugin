@@ -1,0 +1,277 @@
+"""Idempotent runtime hooks into pymisha's virtual-track, query & variant evaluators.
+
+Does NOT modify any files in the installed pymisha conda environment.
+Calling ``install(pm)`` (done automatically when creating a model vtrack)
+wraps three minimal extension points in pymisha:
+
+1. ``_compute_vtrack_values`` across ``vtracks``, ``extract``, ``summary``,
+   and ``variants`` — routes ``kind == "model"`` vtracks to ``pymisha_nn``.
+2. ``variants._gvariants_reach`` + ``variants.gextract_variants`` — supplies
+   sequence reach and forces exact window mode with uniform batch bucketing
+   for both ``ref`` and ``alt`` evaluations.
+3. Top-level query entry points (``gextract``, ``gscreen``, ``gsummary``,
+   ``gquantiles``, ``gdist``, ``gcor``, ``gintervals_summary``,
+   ``gintervals_quantiles``, ``gbins_summary``) — scopes:
+     - which sibling model vtracks are active (never computing unused heads),
+     - automatic cache cleanup when the query exits (no lingering multi-GB arrays),
+     - temporary ``CONFIG["multitasking"] = False`` ONLY while a CUDA model
+       vtrack is active in the query (protecting mixed physical+model queries
+       from C++ fork() after CUDA init, and restoring the user's setting on exit).
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import Any, Callable
+
+import numpy as np
+
+from .engine import compute_model_vtrack, get_model_variant_reach, query_scope
+
+_INSTALLED_ATTR = "_pymisha_nn_installed"
+
+
+def _find_referenced_model_vtracks(expr_objs: list[Any]) -> set[str]:
+    """Return the subset of registered ``kind='model'`` vtracks referenced in *expr_objs*."""
+    from pymisha import _shared
+    from pymisha.expr import _parse_expr_vars
+
+    model_vts = {
+        name
+        for name, cfg in _shared._VTRACKS.items()
+        if cfg.get("kind") == "model"
+    }
+    if not model_vts:
+        return set()
+
+    used: set[str] = set()
+    for obj in expr_objs:
+        if obj is None:
+            continue
+        if isinstance(obj, str):
+            strs = [obj]
+        elif isinstance(obj, (list, tuple)):
+            strs = [s for s in obj if isinstance(s, str)]
+        else:
+            continue
+        for s in strs:
+            try:
+                _, _, vts, _ = _parse_expr_vars(s, set(), model_vts)
+                used.update(vts)
+            except Exception:
+                # Fallback token check if expression contains unusual syntax
+                for vt in model_vts:
+                    if vt in s:
+                        used.add(vt)
+    return used
+
+
+def _uses_cuda_model(vtrack_names: set[str]) -> bool:
+    from pymisha import _shared
+
+    for vt in vtrack_names:
+        cfg = _shared._VTRACKS.get(vt)
+        if cfg is None or cfg.get("kind") != "model":
+            continue
+        runner = cfg.get("runner")
+        if runner is not None and getattr(runner, "device", None) is not None:
+            if runner.device.type == "cuda":
+                return True
+    return False
+
+
+def _wrap_query_fn(
+    pm: Any,
+    orig_fn: Callable[..., Any],
+    expr_extractor: Callable[[tuple[Any, ...], dict[str, Any]], list[Any]],
+    *,
+    force_window: bool = False,
+    uniform_bucket: bool = False,
+) -> Callable[..., Any]:
+    @functools.wraps(orig_fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        expr_objs = expr_extractor(args, kwargs)
+        active = _find_referenced_model_vtracks(expr_objs)
+        if not active:
+            return orig_fn(*args, **kwargs)
+
+        # Temporarily disable multitasking ONLY while a CUDA model vtrack is
+        # active so mixed physical+model queries never fork() after CUDA init,
+        # then restore the caller's original CONFIG["multitasking"].
+        disable_mt = _uses_cuda_model(active) and bool(pm.CONFIG.get("multitasking", False))
+        prev_mt = pm.CONFIG.get("multitasking", True)
+        if disable_mt:
+            pm.CONFIG["multitasking"] = False
+        try:
+            with query_scope(
+                active_vtracks=active,
+                force_window=force_window,
+                uniform_bucket=uniform_bucket,
+                clear_cache_on_exit=True,
+            ):
+                return orig_fn(*args, **kwargs)
+        finally:
+            if disable_mt:
+                pm.CONFIG["multitasking"] = prev_mt
+
+    return _wrapped
+
+
+def _first_arg_or_expr(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    if args:
+        return [args[0]]
+    return [kwargs.get("expr")]
+
+
+def _all_pos_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    return list(args)
+
+
+def _even_pos_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    return list(args[0::2])
+
+
+def _gbins_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    out = list(args[0::2])
+    if "expr" in kwargs:
+        out.append(kwargs["expr"])
+    return out
+
+
+def install(pm: Any) -> Any:
+    """Install pymisha_nn hooks into an imported ``pymisha`` module (idempotent)."""
+    if getattr(pm, _INSTALLED_ATTR, False):
+        return pm
+
+    from pymisha import _shared, extract, summary, vtracks
+
+    orig_compute = vtracks._compute_vtrack_values
+
+    def _patched_compute_vtrack_values(
+        vtrack_name: str,
+        intervals: Any,
+        subs: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> Any:
+        cfg = _shared._VTRACKS.get(vtrack_name)
+        if cfg is not None and cfg.get("kind") == "model":
+            return compute_model_vtrack(pm, vtrack_name, cfg, intervals, subs=subs)
+        if subs is None:
+            return orig_compute(vtrack_name, intervals)
+        return orig_compute(vtrack_name, intervals, subs=subs)
+
+    vtracks._compute_vtrack_values = _patched_compute_vtrack_values
+    extract._compute_vtrack_values = _patched_compute_vtrack_values
+    summary._compute_vtrack_values = _patched_compute_vtrack_values
+
+    # Wrap top-level query entry points for active-head filtering, cache release,
+    # and scoped CUDA-safe multitasking.
+    extract_verbs = [
+        ("gextract", _first_arg_or_expr),
+        ("gextract_matrix", _first_arg_or_expr),
+        ("gscreen", _first_arg_or_expr),
+    ]
+    for name, extractor in extract_verbs:
+        if hasattr(extract, name):
+            wrapped = _wrap_query_fn(pm, getattr(extract, name), extractor)
+            setattr(extract, name, wrapped)
+            if hasattr(pm, name):
+                setattr(pm, name, wrapped)
+
+    summary_verbs = [
+        ("gsummary", _first_arg_or_expr),
+        ("gquantiles", _first_arg_or_expr),
+        ("gintervals_summary", _first_arg_or_expr),
+        ("gintervals_quantiles", _first_arg_or_expr),
+        ("gcor", _all_pos_args),
+        ("gdist", _even_pos_args),
+        ("gbins_summary", _gbins_args),
+    ]
+    for name, extractor in summary_verbs:
+        if hasattr(summary, name):
+            wrapped = _wrap_query_fn(pm, getattr(summary, name), extractor)
+            setattr(summary, name, wrapped)
+            if hasattr(pm, name):
+                setattr(pm, name, wrapped)
+
+    # Hook pymisha.variants if present (pymisha >= 0.20)
+    try:
+        from pymisha import variants as pm_variants
+    except ImportError:
+        pm_variants = None
+
+    if pm_variants is not None:
+        pm_variants._compute_vtrack_values = _patched_compute_vtrack_values
+        if hasattr(pm_variants, "gextract"):
+            pm_variants.gextract = extract.gextract
+        orig_reach = pm_variants._gvariants_reach
+
+        def _patched_gvariants_reach(expr: str) -> np.ndarray:
+            used_vts = pm_variants._expr_vtracks(expr)
+            model_vts = [
+                vt
+                for vt in used_vts
+                if (_shared._VTRACKS.get(vt) or {}).get("kind") == "model"
+            ]
+            if not model_vts:
+                return orig_reach(expr)
+
+            other_seq_vts = {
+                vt
+                for vt in used_vts
+                if vt not in model_vts
+                and (_shared._VTRACKS.get(vt) or {}).get("src") is None
+            }
+            reaches: list[np.ndarray] = []
+            for vt in model_vts:
+                cfg = _shared._VTRACKS[vt]
+                if cfg.get("input_type", "seq") != "seq":
+                    continue
+                lo, hi = get_model_variant_reach(cfg)
+                reaches.append(np.array([[lo, hi]], dtype=np.int64))
+
+            if other_seq_vts:
+                other_arr = pm._pymisha.pm_gvariants_reach(
+                    expr, extract._build_vtracks_dict(other_seq_vts)
+                )
+                if len(other_arr):
+                    reaches.append(
+                        np.asarray(other_arr, dtype=np.int64).reshape(-1, 2)
+                    )
+
+            if not reaches:
+                raise ValueError(
+                    f'Expression "{expr}" has no sequence virtual track, so no substitution can change it'
+                )
+            return np.vstack(reaches)
+
+        pm_variants._gvariants_reach = _patched_gvariants_reach
+
+        # Wrap gextract_variants: force exact window mode AND uniform batch
+        # bucketing so ref and alt never disagree under stitched vtracks or
+        # 32-vs-128 batch padding buckets.
+        if hasattr(pm_variants, "gextract_variants"):
+            wrapped_gv = _wrap_query_fn(
+                pm,
+                pm_variants.gextract_variants,
+                _first_arg_or_expr,
+                force_window=True,
+                uniform_bucket=True,
+            )
+            pm_variants.gextract_variants = wrapped_gv
+            if hasattr(pm, "gextract_variants"):
+                pm.gextract_variants = wrapped_gv
+
+    # Attach public API helpers onto pm for ergonomic `pm.gvtrack_create_model(...)` usage
+    from .adapters import (
+        gvtrack_create_cherimoya,
+        gvtrack_create_cuthead,
+        gvtrack_create_model,
+    )
+    from .materialize import gtrack_create_from_model
+
+    pm.gvtrack_create_model = gvtrack_create_model
+    pm.gvtrack_create_cuthead = gvtrack_create_cuthead
+    pm.gvtrack_create_cherimoya = gvtrack_create_cherimoya
+    pm.gtrack_create_from_model = gtrack_create_from_model
+    setattr(pm, _INSTALLED_ATTR, True)
+    return pm
