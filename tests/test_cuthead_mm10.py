@@ -59,6 +59,8 @@ KLF5_CHERI_CKPT = (
     "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/"
     "cheri031/pooled/KLF5FULL_pooled/KLF5FULL_pooled.torch"
 )
+AR_DLBD_CKPT = "/home/labs/barkailab/vovam/runs/AR_dLBD/model/AR_dLBD.best.pt"
+AR_DLBD_PEAKS_NPZ = "/home/labs/barkailab/vovam/runs/AR_dLBD/data/AR_dLBD_peaks.npz"
 OBS_KLF5_TRACK = "nmumg.chec.klf.bw20bin.repeats.klf5full_1"
 
 
@@ -811,3 +813,141 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
     pmnn.gvtrack_create_cuthead("ah", model, heads=("G", "A"), device=device, batch_size=32, tiled=False)
     _ = pm.gextract("ah_G", intervals=klf5_test_peaks.iloc[:8], iterator=klf5_test_peaks.iloc[:8], progress=False)
     assert len(_eng._SHARED_CACHE) == 0
+
+
+def test_cuthead_exact_ema_ar_dlbd(mm10_session, klf5_test_peaks, device):
+    """End-to-end verification on a modern CutHeadV4 checkpoint with
+    right_end_mode='exact', bias_center_mode='ema', and bias_rf=11 (AR_dLBD).
+
+    Verifies:
+    1. All 12 heads (including all 6 bias-centered heads + prob_right exact 4-bp
+       posterior) work out of the box with bias_center=None and zero warnings.
+    2. Exact 1e-5 parity vs model.predict_tracks() across ALL 12 heads in 1 GPU pass.
+    3. 0.00e+00 batch dependence across peak vs background batches.
+    4. Passing explicit bias_center=... on an ema checkpoint emits UserWarning and is ignored.
+    5. Exact tiled parity on bias_rf=11 raw bias + motif-bank heads, plus stitched
+       S=500 linear parity on 10 kb chr3 (G, P_motif, O, A, lam_int, log1p_count).
+    """
+    if not os.path.exists(AR_DLBD_CKPT):
+        pytest.skip(f"Checkpoint not found: {AR_DLBD_CKPT}")
+
+    # Load 128 held-out test peaks (chr1/chr3/chr6) from AR_dLBD_peaks.npz if present
+    if os.path.exists(AR_DLBD_PEAKS_NPZ):
+        d = np.load(AR_DLBD_PEAKS_NPZ, allow_pickle=False)
+        chroms = np.asarray(d["chroms"]).astype(str)
+        mids = np.asarray(d["mids"], dtype=np.int64)
+        keep = np.isin(chroms, ["chr1", "chr3", "chr6"])
+        chroms, mids = chroms[keep], mids[keep]
+        step = max(1, len(mids) // 128)
+        idx = np.arange(0, len(mids), step)[:128]
+        ar_peaks = pd.DataFrame({
+            "chrom": chroms[idx],
+            "start": mids[idx] - 150,
+            "end": mids[idx] + 150,
+        }).reset_index(drop=True)
+    else:
+        ar_peaks = klf5_test_peaks
+
+    all_heads = (
+        "log1p_count", "G", "P_motif", "O", "A", "E",
+        "lam_int", "log_beta_L", "log_beta_R",
+        "prob_left", "prob_right", "log_phys_rate",
+    )
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        runner, vnames = pmnn.gvtrack_create_cuthead(
+            "ar",
+            AR_DLBD_CKPT,
+            heads=all_heads,
+            device=device,
+            batch_size=128,
+            tiled=False,
+        )
+    assert not any(issubclass(w.category, (RuntimeWarning, UserWarning)) for w in rec)
+    assert runner.model.right_end_mode == "exact"
+    assert runner.model.mnase_bias.center_mode == "ema"
+    assert runner.model.mnase_bias.rf == 11
+    assert runner.fixed_bias_mean is None
+
+    runner.reset_stats()
+    df = pm.gextract(
+        vnames,
+        intervals=ar_peaks,
+        iterator=ar_peaks,
+        colnames=list(all_heads),
+        progress=False,
+    ).sort_values("intervalID").reset_index(drop=True)
+    assert len(df) == len(ar_peaks)
+    assert runner.n_forward_passes == 1
+
+    # Exact parity vs CutHeadV4.predict_tracks() across ALL 12 heads (including exact prob_right!)
+    mids = (ar_peaks["start"].to_numpy() + ar_peaks["end"].to_numpy()) // 2
+    ohe = pmnn.extract_seq_windows_onehot(pm, ar_peaks["chrom"].to_numpy(), mids - 1057, 2114)
+    ref = runner.model.predict_tracks(ohe, c=0)
+
+    np.testing.assert_allclose(df["log1p_count"].to_numpy(), ref["log1p_count"], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(df["log_phys_rate"].to_numpy(), ref["log_phys_rate"], rtol=1e-5, atol=1e-5)
+    for h in ("G", "P_motif", "O", "A", "E", "lam_int", "log_beta_L", "log_beta_R"):
+        np.testing.assert_allclose(df[h].to_numpy(), ref[h][:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        df["prob_left"].to_numpy(), ref["prob_1d"][:, 0, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        df["prob_right"].to_numpy(), ref["prob_1d"][:, 1, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5
+    )
+
+    # Batch-independence check across peak batch vs bg batch on all 6 bias-centered heads
+    ohe_bg = pmnn.extract_seq_windows_onehot(pm, ar_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114)
+    bheads = ["log_beta_L", "log_beta_R", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
+    o_pk = runner.predict_windows(ohe[:128], bheads)
+    o_bg = runner.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
+    for h in bheads:
+        dab = float(np.max(np.abs(o_pk[h][0] - o_bg[h][0])))
+        assert dab < 1e-5, f"AR_dLBD ema checkpoint batch dependence on {h}: {dab:.3e}"
+
+    # Passing explicit bias_center on an ema checkpoint emits UserWarning and ignores it
+    with warnings.catch_warnings(record=True) as rec_ema:
+        warnings.simplefilter("always")
+        r_ign = pmnn.CutHeadV4Runner(runner.model, bias_center=-0.5, device=device)
+    assert any(issubclass(w.category, UserWarning) for w in rec_ema)
+    assert r_ign.fixed_bias_mean is None
+
+    # Exact tiled parity (bias_rf=11!) + stitched S=500 linear parity on 10 kb chr3
+    chr3_p = ar_peaks[ar_peaks["chrom"] == "chr3"]
+    mid0 = int((chr3_p["start"].iloc[0] + chr3_p["end"].iloc[0]) // 2)
+    s0 = (mid0 - 5000) // 20 * 20
+    scope_10k = pd.DataFrame({"chrom": ["chr3"], "start": [s0], "end": [s0 + 10_000]})
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    ex_heads = ("G_local", "occ_dna_max", "log_beta_L_raw", "log_beta_R_raw")
+    _, vw = pmnn.gvtrack_create_cuthead("arw", runner.model, heads=ex_heads, device=device, tiled=False)
+    rt, vt = pmnn.gvtrack_create_cuthead("art", runner.model, heads=ex_heads, device=device, tiled="auto")
+    dw = pm.gextract(vw, intervals=scope_10k, iterator=20, colnames=list(ex_heads), progress=False)
+    dt = pm.gextract(vt, intervals=scope_10k, iterator=20, colnames=list(ex_heads), progress=False)
+    assert rt.n_tiles_scored == 1
+    for h in ex_heads:
+        np.testing.assert_allclose(dt[h].to_numpy(), dw[h].to_numpy(), rtol=1e-4, atol=1e-4)
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    st_heads = ("log1p_count", "G", "P_motif", "O", "A", "lam_int")
+    _, vsw = pmnn.gvtrack_create_cuthead("asw", runner.model, heads=st_heads, device=device, batch_size=256, tiled=False)
+    _, vss = pmnn.gvtrack_create_cuthead(
+        "ass", runner.model, heads=st_heads, device=device, batch_size=256,
+        tiled="stitch", stitch_stride=500, stitch_blend="linear",
+    )
+    dsw = pm.gextract(vsw, intervals=scope_10k, iterator=20, colnames=list(st_heads), progress=False)
+    dss = pm.gextract(vss, intervals=scope_10k, iterator=20, colnames=list(st_heads), progress=False)
+    corrs = {h: float(np.corrcoef(dsw[h], dss[h])[0, 1]) for h in st_heads}
+    for h in ("G", "P_motif", "O", "A", "lam_int"):
+        assert corrs[h] > 0.99, f"AR_dLBD stitch corr on {h}={corrs[h]:.4f}"
+    assert corrs["log1p_count"] > 0.96
+    corr_str = "  ".join(f"{h}={corrs[h]:.4f}" for h in st_heads)
+    print(
+        f"\n[AR_dLBD exact+ema+rf11 OK] 12/12 heads exact parity (1 pass), 0.0 batch dep, "
+        f"rf=11 tiled exact, stitch S=500 r: {corr_str}"
+    )

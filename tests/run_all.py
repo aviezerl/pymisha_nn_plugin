@@ -78,6 +78,7 @@ def run_suite() -> int:
         t_mm10.test_cuthead_multicond_and_cherimoya,
         t_mm10.test_cuthead_v43_stitched_parity_and_1mb_benchmark,
         t_mm10.test_cuthead_v43_stitched_chunk_invariance_and_variants,
+        t_mm10.test_cuthead_exact_ema_ar_dlbd,
     ]
 
     for fn in mm10_tests:
