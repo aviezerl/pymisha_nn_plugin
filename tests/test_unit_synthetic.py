@@ -865,6 +865,36 @@ def test_gtrack_create_from_model_multihead(device: str):
         after = pm.gextract("pred.h0", intervals=scope, iterator=20, colnames=["t0"], progress=False)
         np.testing.assert_allclose(after["t0"].to_numpy(), cmp["t0"].to_numpy(), rtol=1e-6, atol=1e-6)
 
+        # Rollback safety: if the 2nd destination gtrack_mv fails mid-swap, BOTH original
+        # pred.h0 and pred.h1 must be restored intact with no leftover temp/backup tracks!
+        orig_mv = pm.gtrack_mv
+
+        def _failing_second_dest_mv(src: str, dest: str) -> None:
+            if src.startswith("pmnn_tmp_") and dest == "pred.h1":
+                raise RuntimeError("simulated disk error on 2nd track swap")
+            orig_mv(src, dest)
+
+        pm.gtrack_mv = _failing_second_dest_mv
+        raised_swap = False
+        try:
+            pmnn.gtrack_create_from_model(
+                {"pred.h0": "m_h1", "pred.h1": "m_h0"},  # deliberately swapped heads
+                description="should roll back cleanly",
+                intervals=scope,
+                binsize=20,
+                overwrite=True,
+            )
+        except RuntimeError:
+            raised_swap = True
+        finally:
+            pm.gtrack_mv = orig_mv
+        assert raised_swap
+        assert pm.gtrack_exists("pred.h0") and pm.gtrack_exists("pred.h1")
+        rb = pm.gextract(["pred.h0", "pred.h1"], intervals=scope, iterator=20, colnames=["t0", "t1"], progress=False)
+        np.testing.assert_allclose(rb["t0"].to_numpy(), cmp["t0"].to_numpy(), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(rb["t1"].to_numpy(), cmp["t1"].to_numpy(), rtol=1e-6, atol=1e-6)
+        assert not any(t.startswith("pmnn_") for t in pm.gtrack_ls())
+
         # Sparse materialization path
         sp_iv = pd.DataFrame({"chrom": [chrom0, chrom0], "start": [10_000, 11_000], "end": [10_040, 11_040]})
         pmnn.gtrack_create_from_model(

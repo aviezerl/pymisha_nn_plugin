@@ -53,6 +53,8 @@ KLF5_V43_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_3_K64_s0/best.pt")
 KLF5_V44_COOP_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_4_coop_s0/KLF5FULL_v4_4_coop.best.pt")
 KLF5_V42_NUC_CKPT = os.path.join(VPLOT_DIR, "models/KLF5FULL_v4_2_K64_nuc_s0/best.pt")
 KLF5_EVAL_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_own_eval.npz")
+KLF5_POOLED_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_pooled.npz")
+KLF5_NEGS_NPZ = os.path.join(VPLOT_DIR, "data/KLF5FULL_negatives.npz")
 KLF5_CHERI_CKPT = (
     "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/"
     "cheri031/pooled/KLF5FULL_pooled/KLF5FULL_pooled.torch"
@@ -109,26 +111,27 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
 
     pm.gvtrack_clear()
     pmnn.clear_model_cache()
-    heads = ("log1p_count", "G", "P_motif", "O", "A", "log_beta_L", "prob_left")
+    inv_heads = ("log1p_count", "G", "P_motif", "O", "A")
     runner, vnames = pmnn.gvtrack_create_cuthead(
         "klf5",
         KLF5_V43_CKPT,
-        heads=heads,
+        heads=inv_heads,
         device=device,
         batch_size=128,
         tiled=False,
     )
+    assert runner.fixed_bias_mean is None
 
     runner.reset_stats()
     df = pm.gextract(
         vnames,
         intervals=klf5_test_peaks,
         iterator=klf5_test_peaks,
-        colnames=list(heads),
+        colnames=list(inv_heads),
         progress=False,
     )
     assert df is not None and len(df) == len(klf5_test_peaks)
-    # 128 peaks, batch_size=128, 7 heads -> EXACTLY 1 forward pass!
+    # 128 peaks, batch_size=128, 5 invariant heads -> EXACTLY 1 forward pass!
     assert runner.n_forward_passes == 1, f"Expected 1 shared GPU pass, got {runner.n_forward_passes}"
 
     df_ord = df.sort_values("intervalID").reset_index(drop=True)
@@ -141,14 +144,42 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
     ref = runner.model.predict_tracks(ohe, c=0)
 
     # 300 bp peak around center maps to [350:650] of the 1000 bp output window.
-    # Under default bias_center="auto", all bias-invariant heads match predict_tracks()
-    # exactly, while bias-dependent heads (log_beta_L/R, lam_int, prob_left/right,
-    # log_phys_rate) use a frozen 7-mer centering constant and are 100% batch-independent.
-    assert runner.fixed_bias_mean is not None and np.isfinite(runner.fixed_bias_mean)
     np.testing.assert_allclose(df_ord["log1p_count"].to_numpy(), ref["log1p_count"], rtol=1e-5, atol=1e-5)
     for h in ("G", "P_motif", "O", "A"):
         ref_mean = ref[h][:, 350:650].mean(axis=1)
         np.testing.assert_allclose(df_ord[h].to_numpy(), ref_mean, rtol=1e-5, atol=1e-5)
+
+    # Legacy bias_center_mode="batch" checkpoint MUST refuse bias-centered heads when bias_center=None
+    for bh in ("log_beta_L", "lam_int", "prob_left", "prob_right", "log_phys_rate"):
+        raised_reg = False
+        try:
+            pmnn.gvtrack_create_cuthead("bad_bc", runner.model, heads=(bh,), device=device)
+        except ValueError:
+            raised_reg = True
+        assert raised_reg, f"Expected ValueError registering {bh!r} with bias_center=None on legacy ckpt"
+
+        raised_pred = False
+        try:
+            runner.predict_windows(ohe[:2], [bh])
+        except ValueError:
+            raised_pred = True
+        assert raised_pred, f"Expected ValueError predicting {bh!r} with bias_center=None on legacy ckpt"
+
+    # Calibrate deterministic training-mix bias_center using the checkpoint's training peaks + negatives
+    bc = pmnn.calibrate_cuthead_bias_center(
+        runner.model,
+        KLF5_POOLED_NPZ,
+        KLF5_NEGS_NPZ,
+        negative_ratio=0.25,
+        jitter=500,
+        n_peaks=2048,
+        seed=0,
+        device=device,
+    )
+    assert np.isfinite(bc)
+
+    r_cal = pmnn.CutHeadV4Runner(runner.model, bias_center=bc, device=device)
+    assert r_cal.fixed_bias_mean == bc
 
     # Batch-independence check across peak batch vs bg batch vs single-locus padded query
     from pymisha_nn.engine import _predict_windows_padded
@@ -157,23 +188,41 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
         pm, klf5_test_peaks["chrom"].to_numpy(), mids + 15_000 - 1057, 2114
     )
     bheads = ["log_beta_L", "lam_int", "prob_left", "prob_right", "log_phys_rate"]
-    o_pk = runner.predict_windows(ohe[:128], bheads)
-    o_bg = runner.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
-    o_one = _predict_windows_padded(runner, ohe[:1], bheads, batch_size=128, rc_average=False)
+    o_pk = r_cal.predict_windows(ohe[:128], bheads)
+    o_bg = r_cal.predict_windows(np.concatenate([ohe[:1], ohe_bg[:127]], axis=0), bheads)
+    o_one = _predict_windows_padded(r_cal, ohe[:1], bheads, batch_size=128, rc_average=False)
     for h in bheads:
-        # Peak-batch vs bg-batch run at identical batch size (128): must match to ~0!
         dab = float(np.max(np.abs(o_pk[h][0] - o_bg[h][0])))
         dac = float(np.max(np.abs(o_pk[h][0] - o_one[h][0])))
-        # log_beta_L has zero backbone dependence (pure 7-mer CNN); physics heads see tiny
-        # CheriBlock bf16 bucket difference (~2e-4) between batch=32 and batch=128.
         tol_bg = 1e-5 if h == "log_beta_L" else 1e-4
         tol_one = 1e-5 if h == "log_beta_L" else 5e-3
         assert dab < tol_bg, f"Batch dependence on {h}: peak-vs-bg diff={dab:.3e}"
         assert dac < tol_one, f"Single-locus dependence on {h}: peak-vs-padded1 diff={dac:.3e}"
+
+    # Verify training-mix calibration against an independent training-like 4:1 batch (different seed!)
+    rng = np.random.default_rng(999)
+    dp = np.load(KLF5_POOLED_NPZ, allow_pickle=True)
+    dn = np.load(KLF5_NEGS_NPZ, allow_pickle=True)
+    p_idx = rng.choice(len(dp["mids"]), size=102, replace=False)
+    n_idx = rng.choice(len(dn["mids"]), size=26, replace=False)
+    p_jit = rng.integers(-500, 501, size=102)
+    tr_ch = np.concatenate([dp["chroms"][p_idx].astype(str), dn["chroms"][n_idx].astype(str)]).astype(object)
+    tr_st = np.concatenate([dp["mids"][p_idx].astype(np.int64) + p_jit, dn["mids"][n_idx].astype(np.int64)]) - 1057
+    x_tr = pmnn.extract_seq_windows_onehot(pm, tr_ch, tr_st, 2114)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        r_batch = pmnn.CutHeadV4Runner(runner.model, bias_center="batch", device=device)
+    o_cal_tr = r_cal.predict_windows(x_tr, ["lam_int", "log_phys_rate"])
+    o_batch_tr = r_batch.predict_windows(x_tr, ["lam_int", "log_phys_rate"])
+    tr_ratio = float(np.median(o_cal_tr["lam_int"] / np.maximum(o_batch_tr["lam_int"], 1e-12)))
+    tr_dlpr = float(np.median(o_cal_tr["log_phys_rate"] - o_batch_tr["log_phys_rate"]))
     print(
-        f"\n[PARITY + BATCH-INDEP OK] CutHeadV4.3 7 heads over {len(klf5_test_peaks)} mm10 peaks "
-        f"(1 GPU pass; frozen bias_mean={runner.fixed_bias_mean:.4f}, batch-indep verified!)"
+        f"\n[PARITY + TRAINING CALIB OK] CutHeadV4.3 (bias_center={bc:+.4f}): "
+        f"training-like 4:1 batch lam_int ratio={tr_ratio:.3f}, dlog_phys_rate={tr_dlpr:+.3f}"
     )
+    assert 0.94 <= tr_ratio <= 1.06, f"Calibrated bias_center off on training batch: ratio={tr_ratio:.3f}"
+    assert abs(tr_dlpr) < 0.10, f"Calibrated bias_center off on training batch: dlog_phys_rate={tr_dlpr:+.3f}"
 
     # Explicit legacy bias_center="batch" reproduces predict_tracks() on log_beta_L & prob_left
     pm.gvtrack_clear()
@@ -199,38 +248,6 @@ def test_cuthead_v43_exact_parity_and_shared_cache(mm10_session, klf5_test_peaks
     ).sort_values("intervalID").reset_index(drop=True)
     np.testing.assert_allclose(df_leg["log_beta_L"].to_numpy(), ref["log_beta_L"][:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(df_leg["prob_left"].to_numpy(), ref["prob_2d"].sum(axis=1)[:, 350:650].mean(axis=1), rtol=1e-5, atol=1e-5)
-
-    # Genomic bias calibration check:
-    # 1) Must match an independent genome-wide mm10 batch closely (within ~5% on lam_int)
-    # 2) Must also stay reasonably close on a GC-rich 50/50 KLF5 peak+flank batch
-    #    (unlike neutral-flank 7-mers which shifted lam_int by 1.39x and log_phys_rate by +0.55)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        r_batch = pmnn.CutHeadV4Runner(runner.model, bias_center="batch", device=device)
-
-    all_c = pm.gintervals_all()
-    chr1_len = int(all_c.loc[all_c["chrom"] == "chr1", "end"].iloc[0])
-    gw_starts = np.linspace(15_000_000, chr1_len - 15_000_000, 128, dtype=np.int64)
-    x_gw = pmnn.extract_seq_windows_onehot(pm, np.full(128, "chr1", dtype=object), gw_starts, 2114)
-    x_gw = x_gw[x_gw.sum(axis=1).min(axis=1) > 0.5]
-    o_auto_gw = runner.predict_windows(x_gw, ["lam_int", "log_phys_rate"])
-    o_batch_gw = r_batch.predict_windows(x_gw, ["lam_int", "log_phys_rate"])
-    gw_ratio = float(np.median(o_auto_gw["lam_int"] / np.maximum(o_batch_gw["lam_int"], 1e-12)))
-    gw_dlpr = float(np.median(o_auto_gw["log_phys_rate"] - o_batch_gw["log_phys_rate"]))
-
-    x_mix = np.concatenate([ohe[:64], ohe_bg[:64]], axis=0)
-    o_auto_mix = runner.predict_windows(x_mix, ["lam_int", "log_phys_rate"])
-    o_batch_mix = r_batch.predict_windows(x_mix, ["lam_int", "log_phys_rate"])
-    med_ratio = float(np.median(o_auto_mix["lam_int"] / np.maximum(o_batch_mix["lam_int"], 1e-12)))
-    med_dlpr = float(np.median(o_auto_mix["log_phys_rate"] - o_batch_mix["log_phys_rate"]))
-    print(
-        f"[BIAS CALIB OK] genome-wide batch: lam_int ratio={gw_ratio:.3f}, dlog_phys_rate={gw_dlpr:+.3f} | "
-        f"50/50 peak+flank mix: lam_int ratio={med_ratio:.3f}, dlog_phys_rate={med_dlpr:+.3f}"
-    )
-    assert 0.92 <= gw_ratio <= 1.08, f"Genomic bias mean off on genome-wide batch: ratio={gw_ratio:.3f}"
-    assert abs(gw_dlpr) < 0.12, f"Genomic bias mean off on genome-wide batch: dlog_phys_rate={gw_dlpr:+.3f}"
-    assert 0.85 <= med_ratio <= 1.15, f"Genomic bias mean too far from mixed batch: lam_int ratio={med_ratio:.3f}"
-    assert abs(med_dlpr) < 0.25, f"Genomic bias mean too far from mixed batch: dlog_phys_rate={med_dlpr:+.3f}"
 
 
 def test_cuthead_v43_live_biological_correlation_and_verbs(mm10_session, klf5_test_peaks, device):

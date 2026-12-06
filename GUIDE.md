@@ -92,7 +92,7 @@ This is the single most important knob to understand:
 | `"A"` | 1 bp | Local MNase cleavage activity | No (window) | Yes (`r = 0.9998`) |
 | `"E"` | 1 bp | Exposure `1 - P` | No (window) | Yes |
 | `"lam_int"` | 1 bp | Effective cut intensity `A * E * beta_mid` | No (window) | Yes |
-| `"log_beta_L"`, `"log_beta_R"` | 1 bp | Deterministic centered MNase bias (calibrated genomic baseline on legacy checkpoints; see `bias_center`) | No (window) | Yes |
+| `"log_beta_L"`, `"log_beta_R"` | 1 bp | Centered MNase bias (native `ema`/`none` checkpoints; see `bias_center` for legacy checkpoints) | No (window) | Yes |
 | `"prob_left"`, `"prob_right"` | 1 bp | Marginal 1D fragment-end probabilities from 2D V-plot | No (window) | Yes |
 | `"log_phys_rate"` | scalar | Log total 2D physics rate | No (window) | Yes |
 | `"G_local"` | 1 bp | Direct DNA generator affinity (no backbone) | **Yes (exact)** | Yes |
@@ -100,7 +100,7 @@ This is the single most important knob to understand:
 | `"occ_dna_max"`, `"occ_dna_sum"` | 1 bp | Max / sum occupancy across all `K` motif filters | **Yes (exact)** | Yes |
 | `"log_beta_L_raw"`, `"log_beta_R_raw"` | 1 bp | Uncentered MNase bias (matches `score_sequences()`) | **Yes (exact)** | Yes |
 
-> **Deterministic MNase bias centering (`bias_center="auto"`):** Older `CutHeadV4` checkpoints saved without `bias_center_mode` default to per-batch mean centering inside `CutHeadV4.predict_tracks()`, which makes `log_beta_L/R`, `lam_int`, `prob_left/right`, and `log_phys_rate` depend on what other loci happen to be in the same batch. By default (`bias_center="auto"`), `CutHeadV4Runner` computes a fixed genomic baseline mean once at load time over evenly-spaced N-free 2114 bp windows across the active genome, making every head 100% batch-independent and closely matching genome-wide batches (while differing by ~0.10–0.15 on GC-rich peak-only batches because MNase prefers AT-rich DNA — an approximation to per-batch centering, not an exact identity). Pass `bias_center="batch"` only if you explicitly want legacy batch-centered `predict_tracks()` output (emits a `RuntimeWarning`), or pass a custom float constant (e.g. calibrated on a specific peak set). Newer checkpoints trained with `bias_center_mode="ema"` / `"none"` already use fixed centering and ignore `bias_center`.
+> **MNase bias centering on legacy checkpoints (`bias_center`):** Newer `CutHeadV4` checkpoints trained with `bias_center_mode="ema"` or `"none"` already store a fixed centering constant and work out of the box for every head. Older checkpoints saved without `bias_center_mode` default to per-batch mean centering inside `CutHeadV4.predict_tracks()`, which makes `log_beta_L/R`, `lam_int`, `prob_left/right`, and `log_phys_rate` depend on batch composition. With the default `bias_center=None`, all bias-invariant heads (`log1p_count`, `G`, `G_local`, `P_motif`, `P`, `P_nuc`, `O`, `A`, `E`, `occ_dna:*`, `log_beta_*_raw`) work silently, while requesting any of those 6 bias-centered heads on a legacy checkpoint raises `ValueError` rather than guessing an uncalibrated constant. To score those 6 heads on a legacy checkpoint, calibrate the training-mix constant once via `bc = pmnn.calibrate_cuthead_bias_center(ckpt, peaks_npz, negatives_npz, negative_ratio=0.25, jitter=500)` and pass `bias_center=bc` (or pass `bias_center="batch"` to opt into legacy per-batch centering with a `RuntimeWarning`).
 
 #### Scoring peaks alongside real observed tracks
 

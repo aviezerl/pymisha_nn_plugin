@@ -297,6 +297,14 @@ class GenericPyTorchRunner(ModelRunner):
 # ---------------------------------------------------------------------------
 
 _CUTHEAD_WINDOW_ONLY_HEADS = {"prob_left", "prob_right", "log_phys_rate"}
+_CUTHEAD_BIAS_CENTERED_HEADS = {
+    "log_beta_L",
+    "log_beta_R",
+    "lam_int",
+    "prob_left",
+    "prob_right",
+    "log_phys_rate",
+}
 _CUTHEAD_EXACT_TILED_HEADS = {
     "G_local",
     "occ_dna_max",
@@ -361,87 +369,111 @@ def _validate_cuthead_head(head: str, K: int) -> None:
     )
 
 
-def _compute_genomic_bias_mean(
-    mnase_bias: nn.Module,
-    device: torch.device,
+def _load_loci_chroms_mids(
+    loci: str | os.PathLike[str] | Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load ``(chroms, mids)`` from a vplot2d ``.npz`` file or an intervals DataFrame."""
+    import pandas as pd
+
+    if isinstance(loci, (str, os.PathLike)):
+        d = np.load(str(loci), allow_pickle=True)
+        chroms = np.asarray(d["chroms"]).astype(str)
+        if "mids" in d:
+            mids = np.asarray(d["mids"], dtype=np.int64)
+        else:
+            mids = (np.asarray(d["starts"], dtype=np.int64) + np.asarray(d["ends"], dtype=np.int64)) // 2
+        return chroms, mids
+    if isinstance(loci, pd.DataFrame):
+        chroms = loci["chrom"].astype(str).to_numpy()
+        if "mid" in loci.columns:
+            mids = loci["mid"].to_numpy(dtype=np.int64)
+        else:
+            mids = (loci["start"].to_numpy(dtype=np.int64) + loci["end"].to_numpy(dtype=np.int64)) // 2
+        return chroms, mids
+    raise TypeError(f"Expected path to .npz file or DataFrame, got {type(loci).__name__}")
+
+
+def calibrate_cuthead_bias_center(
+    model_or_path: Any,
+    peaks: str | os.PathLike[str] | Any,
+    negatives: str | os.PathLike[str] | Any | None = None,
     *,
-    n_windows: int = 256,
-    window: int = 2114,
+    negative_ratio: float = 0.25,
+    jitter: int = 500,
+    n_peaks: int = 2048,
+    seed: int = 0,
+    batch_size: int = 128,
+    device: str | torch.device = "cuda",
+    cuthead_pkg_dir: str | None = None,
 ) -> float:
-    """Deterministic genomic baseline mean of ``mnase_bias._raw`` for legacy
-    ``center_mode='batch'`` checkpoints.
+    """Calibrate a deterministic MNase bias centering constant for a legacy
+    ``bias_center_mode='batch'`` ``CutHeadV4`` checkpoint using its training loci.
 
-    Samples evenly-spaced N-free genomic windows across the active pymisha
-    genome (proportional to chromosome length, avoiding chromosome ends) and
-    evaluates ``0.5 * (mean(log_bL) + mean(log_bR))`` — the exact centering
-    formula of ``LocalMNaseBiasRF.forward`` on real genomic DNA rather than
-    out-of-distribution 0.25-flanked 7-mers. Falls back to deterministic
-    synthetic one-hot DNA if no pymisha database is attached.
+    Samples up to *n_peaks* peak loci (uniformly jittered in ``[-jitter, +jitter]``)
+    plus ``round(n_peaks * negative_ratio)`` negative loci (when *negatives* is
+    given), matching ``43_train_v4.py``'s training batch distribution, and returns
+    ``0.5 * (mean(log_bL) + mean(log_bR))``. Pass the returned float as
+    ``bias_center=`` to ``CutHeadV4Runner`` or ``gvtrack_create_cuthead``.
     """
-    x_use: np.ndarray | None = None
-    use_valid_mask = False
+    import pymisha as pm
+    from pymisha import _shared
 
-    try:
-        import pymisha as pm
-        from pymisha import _shared
+    if getattr(_shared, "_GROOT", None) is None:
+        raise RuntimeError(
+            "No active pymisha genome database (call pm.gsetroot(...) before "
+            "calibrate_cuthead_bias_center())."
+        )
 
-        if getattr(_shared, "_GROOT", None) is not None:
-            all_chr = pm.gintervals_all()
-            if all_chr is not None and len(all_chr) > 0:
-                valid = all_chr[all_chr["end"] >= window].sort_values("chrom").reset_index(drop=True)
-                if len(valid) > 0:
-                    chroms = valid["chrom"].astype(str).to_numpy()
-                    lengths = valid["end"].to_numpy(dtype=np.int64)
-                    cum = np.cumsum(lengths)
-                    total_len = int(cum[-1])
-                    n_cand = max(n_windows * 2, 384)
-                    lo_g = int(0.02 * total_len)
-                    hi_g = max(lo_g + 1, int(0.98 * total_len))
-                    g_pos = np.linspace(lo_g, hi_g, n_cand, dtype=np.int64)
-                    c_idx = np.clip(np.searchsorted(cum, g_pos, side="right"), 0, len(chroms) - 1)
-                    prev_cum = np.where(c_idx > 0, cum[np.maximum(c_idx - 1, 0)], 0)
-                    local_mid = g_pos - prev_cum
-                    win_starts = np.clip(local_mid - (window // 2), 0, lengths[c_idx] - window)
-                    c_arr = chroms[c_idx].astype(object)
-                    x_cand = extract_seq_windows_onehot(pm, c_arr, win_starts, window)
-                    n_free = x_cand.sum(axis=1).min(axis=1) > 0.5
-                    if int(n_free.sum()) >= 16:
-                        x_ok = x_cand[n_free]
-                        if len(x_ok) > n_windows:
-                            pick = np.linspace(0, len(x_ok) - 1, n_windows, dtype=np.int64)
-                            x_ok = x_ok[pick]
-                        x_use = x_ok
-                    elif float(x_cand.sum()) > 0.0:
-                        x_use = x_cand[:n_windows]
-                        use_valid_mask = True
-    except Exception:
-        x_use = None
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        dev = torch.device("cpu")
 
-    if x_use is None or len(x_use) == 0:
-        rng = np.random.default_rng(0)
-        bases = rng.integers(0, 4, size=(n_windows, window))
-        x_use = np.zeros((n_windows, 4, window), dtype=np.float32)
-        rows_i = np.arange(n_windows)[:, None]
-        cols_i = np.arange(window)[None, :]
-        x_use[rows_i, bases, cols_i] = 1.0
-        use_valid_mask = False
+    if isinstance(model_or_path, CutHeadV4Runner):
+        model = model_or_path.model
+    elif isinstance(model_or_path, (str, os.PathLike)):
+        CutHeadV4 = _import_cuthead_v4(cuthead_pkg_dir)
+        model = CutHeadV4.load(str(model_or_path), device=str(dev))
+    else:
+        model = model_or_path
+    model = model.to(dev)
+    model.eval()
+
+    rng = np.random.default_rng(int(seed))
+    p_chroms, p_mids = _load_loci_chroms_mids(peaks)
+    if len(p_mids) == 0:
+        raise ValueError("peaks contains 0 loci")
+    k_p = min(int(n_peaks), len(p_mids))
+    p_idx = rng.choice(len(p_mids), size=k_p, replace=False)
+    p_chroms = p_chroms[p_idx]
+    p_mids = p_mids[p_idx]
+    if jitter > 0:
+        p_mids = p_mids + rng.integers(-int(jitter), int(jitter) + 1, size=k_p)
+
+    chrom_parts = [p_chroms.astype(object)]
+    start_parts = [p_mids - 1057]
+
+    if negatives is not None and negative_ratio > 0.0:
+        n_chroms, n_mids = _load_loci_chroms_mids(negatives)
+        if len(n_mids) > 0:
+            k_n = min(max(1, int(round(k_p * float(negative_ratio)))), len(n_mids))
+            n_idx = rng.choice(len(n_mids), size=k_n, replace=False)
+            chrom_parts.append(n_chroms[n_idx].astype(object))
+            start_parts.append(n_mids[n_idx] - 1057)
+
+    all_chroms = np.concatenate(chrom_parts)
+    all_starts = np.concatenate(start_parts)
+    x_np = extract_seq_windows_onehot(pm, all_chroms, all_starts, 2114)
 
     total_sum = 0.0
     total_count = 0
+    bs = max(1, int(batch_size))
     with torch.inference_mode():
-        for i in range(0, len(x_use), 128):
-            xt = torch.from_numpy(np.ascontiguousarray(x_use[i : i + 128], dtype=np.float32)).to(device)
-            lbL = mnase_bias._raw(xt).float()
-            lbR = mnase_bias._raw(xt.flip(dims=(1, 2))).flip(dims=(1,)).float()
-            if use_valid_mask:
-                m = xt.sum(dim=1) > 0.5
-                n_m = int(m.sum().item())
-                if n_m > 0:
-                    total_sum += float(0.5 * (lbL[m].sum().item() + lbR[m].sum().item()))
-                    total_count += n_m
-            else:
-                total_sum += float(0.5 * (lbL.sum().item() + lbR.sum().item()))
-                total_count += int(lbL.numel())
+        for i in range(0, len(x_np), bs):
+            xt = torch.from_numpy(np.ascontiguousarray(x_np[i : i + bs], dtype=np.float32)).to(dev)
+            lbL = model.mnase_bias._raw(xt).float()
+            lbR = model.mnase_bias._raw(xt.flip(dims=(1, 2))).flip(dims=(1,)).float()
+            total_sum += float(0.5 * (lbL.sum().item() + lbR.sum().item()))
+            total_count += int(lbL.numel())
     return total_sum / max(total_count, 1)
 
 
@@ -450,19 +482,24 @@ class CutHeadV4Runner(ModelRunner):
 
     Parameters
     ----------
-    bias_center : "auto" | float | "batch", default "auto"
+    bias_center : None | float | "batch", default None
         Controls MNase bias centering for legacy checkpoints saved with
         ``bias_center_mode="batch"`` (newer ``"ema"`` / ``"none"`` checkpoints
-        are already batch-independent and ignore this setting):
+        already store their fixed centering constant and ignore this argument):
 
-        - ``"auto"`` (default): freeze a deterministic genomic baseline constant
-          calibrated once over evenly-spaced N-free 2114 bp windows across the
-          active pymisha genome. Guarantees that ``log_beta_L/R``, ``lam_int``,
-          ``prob_left/right``, and ``log_phys_rate`` are **100% batch-independent**
-          while staying close to the real genomic batch mean seen at training time.
-        - ``float``: use that explicit scalar centering constant.
-        - ``"batch"``: preserve legacy ``predict_tracks`` per-batch mean centering
-          (values for bias-dependent heads vary with batch composition).
+        - ``None`` (default): all bias-invariant heads (``log1p_count``, ``G``,
+          ``G_local``, ``P_motif``, ``P``, ``P_nuc``, ``O``, ``A``, ``E``,
+          ``occ_dna:*``, ``log_beta_*_raw``) work with zero extra arguments;
+          requesting any of the 6 bias-centered heads (``log_beta_L/R``,
+          ``lam_int``, ``prob_left/right``, ``log_phys_rate``) on a legacy
+          batch-centered checkpoint raises ``ValueError`` rather than silently
+          using batch-dependent or miscalibrated centering.
+        - ``float``: freeze that explicit scalar centering constant (compute
+          from the checkpoint's training loci via
+          :func:`calibrate_cuthead_bias_center`).
+        - ``"batch"``: opt into legacy ``predict_tracks`` per-batch mean
+          centering (emits ``RuntimeWarning``; bias-centered heads vary with
+          batch composition).
     """
 
     def __init__(
@@ -470,7 +507,7 @@ class CutHeadV4Runner(ModelRunner):
         model_or_path: Any,
         *,
         cond: int | str = 0,
-        bias_center: str | float = "auto",
+        bias_center: str | float | None = None,
         device: str | torch.device = "cuda",
         amp_dtype: str | torch.dtype | None = None,
         cuthead_pkg_dir: str | None = None,
@@ -509,32 +546,52 @@ class CutHeadV4Runner(ModelRunner):
             if not (0 <= self.cond < int(self.model.n_cond)):
                 raise ValueError(f"cond={self.cond} out of range [0, {self.model.n_cond})")
 
-        # Determine MNase bias centering policy (fixes batch-dependence on legacy checkpoints)
+        # MNase bias centering policy for legacy batch-centered checkpoints
         model_center_mode = getattr(self.model.mnase_bias, "center_mode", "batch")
         self._fixed_bias_mean: float | None = None
+        self._requires_bias_center: bool = False
         if model_center_mode == "batch":
-            if bias_center == "auto":
-                self._fixed_bias_mean = _compute_genomic_bias_mean(self.model.mnase_bias, self.device)
+            if bias_center is None:
+                self._fixed_bias_mean = None
+                self._requires_bias_center = True
             elif bias_center == "batch":
                 self._fixed_bias_mean = None
                 warnings.warn(
                     "CutHeadV4Runner: bias_center='batch' enabled on a legacy batch-centered "
                     "checkpoint; log_beta_L/R, lam_int, prob_left/right, and log_phys_rate "
-                    "will depend on batch composition. Use bias_center='auto' (default) for "
-                    "deterministic per-locus values.",
+                    "will depend on batch composition. Pass bias_center=<float> (from "
+                    "calibrate_cuthead_bias_center) for deterministic per-locus values.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
-            elif isinstance(bias_center, (int, float)):
-                self._fixed_bias_mean = float(bias_center)
+            elif isinstance(bias_center, (int, float)) and not isinstance(bias_center, bool):
+                val = float(bias_center)
+                if not np.isfinite(val):
+                    raise ValueError(f"bias_center must be finite, got {bias_center!r}")
+                self._fixed_bias_mean = val
             else:
                 raise ValueError(
-                    f"Unsupported bias_center={bias_center!r}; expected 'auto', 'batch', or float"
+                    f"Unsupported bias_center={bias_center!r}; expected None, float "
+                    "(e.g. from calibrate_cuthead_bias_center()), or 'batch'"
                 )
 
         # Check whether V4Physics.marginal_1d_probs accepts log_R_sharp (newer CutHeadV4)
         phys_sig = inspect.signature(self.model.physics_c[self.cond].marginal_1d_probs)
         self._marginal_takes_log_r_sharp = "log_R_sharp" in phys_sig.parameters
+
+    def _check_bias_center_for_heads(self, heads: Sequence[str]) -> None:
+        if not self._requires_bias_center:
+            return
+        bad = [h for h in heads if h in _CUTHEAD_BIAS_CENTERED_HEADS]
+        if bad:
+            raise ValueError(
+                f"Legacy CutHeadV4 checkpoint uses bias_center_mode='batch' (no stored bias_mean), "
+                f"so head(s) {bad} depend on batch composition unless calibrated. Either:\n"
+                f"  1) Pass bias_center=<float> calibrated from training loci via "
+                f"pmnn.calibrate_cuthead_bias_center(ckpt, peaks_npz, negatives_npz),\n"
+                f"  2) Pass bias_center='batch' to explicitly opt into legacy per-batch centering, or\n"
+                f"  3) Use a checkpoint trained with bias_center_mode='ema' or 'none'."
+            )
 
     @property
     def fixed_bias_mean(self) -> float | None:
@@ -581,6 +638,7 @@ class CutHeadV4Runner(ModelRunner):
         return True
 
     def _forward_windows_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, np.ndarray]:
+        self._check_bias_center_for_heads(heads)
         need_physics = any(
             h in {"E", "A", "lam_int", "prob_left", "prob_right", "log_phys_rate"}
             for h in heads
@@ -722,6 +780,7 @@ class CutHeadV4Runner(ModelRunner):
         flank: int,
     ) -> dict[str, np.ndarray]:
         """Shift-equivariant tiled forward pass on (1, 4, tile_bp + 2*flank)."""
+        self._check_bias_center_for_heads(heads)
         total_len = x_t.shape[2]
         tile_bp = total_len - 2 * flank
         if tile_bp <= 0:
@@ -1141,7 +1200,7 @@ def gvtrack_create_cuthead(
     *,
     heads: Sequence[str] = ("log1p_count", "G", "P_motif", "O", "A"),
     cond: int | str = 0,
-    bias_center: str | float = "auto",
+    bias_center: str | float | None = None,
     reduce: str | dict[str, str] = "mean",
     reduce_scope: str = "interval",
     rc_average: bool = False,
@@ -1175,6 +1234,7 @@ def gvtrack_create_cuthead(
 
     single_str = isinstance(heads, str)
     head_list = [heads] if single_str else list(heads)
+    runner._check_bias_center_for_heads(head_list)
     created: list[str] = []
 
     for h in head_list:
