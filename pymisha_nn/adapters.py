@@ -8,10 +8,11 @@ Provides:
   ``O``, ``A``, ``E``, ``lam_int``, ``log_beta_L``, ``log_beta_R``,
   ``log_beta_L_raw``, ``log_beta_R_raw``, ``occ_dna:k``, ``prob_left``,
   ``prob_right``, ``log_phys_rate``), with deterministic frozen bias centering
-  for legacy ``batch``-centered checkpoints and support for both legacy and
-  newer ``right_end_mode="exact"`` checkpoints.
+  for legacy ``batch``-centered checkpoints and support for legacy, ``exact``,
+  ``exact_joint``, biophysical count-head, and bank-free checkpoints.
 - ``CherimoyaRunner``: adapter for Cherimoya 0.2.x / 0.3.x checkpoints
-  (including multi-group / stranded ``signal_groups`` models).
+  (including multi-group / stranded ``signal_groups`` models with proper
+  strand-swapping RC averaging and weights-only-first loading).
 - ``gvtrack_create_model``, ``gvtrack_create_cuthead``, ``gvtrack_create_cherimoya``.
 """
 
@@ -21,6 +22,7 @@ import copy
 import inspect
 import numbers
 import os
+import pickle
 import re
 import sys
 import warnings
@@ -36,6 +38,70 @@ from .hook import install
 from .inputs import extract_seq_windows_onehot
 
 _VTRACK_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]*$")
+_BUILTIN_REDUCES = frozenset(
+    {"mean", "avg", "sum", "max", "min", "center", "first", "last", "lse"}
+)
+_VALID_STITCH_BLENDS = frozenset({"auto", "linear", "crop"})
+_CHERIMOYA_HEADS = frozenset({"count", "profile", "profile_prob", "profile_counts"})
+_UNSET: Any = object()
+
+
+def _require_int(val: Any, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {val!r}")
+    return int(val)
+
+
+def _require_pos_int(val: Any, name: str) -> int:
+    i = _require_int(val, name)
+    if i <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {val!r}")
+    return i
+
+
+def _require_nonneg_int(val: Any, name: str) -> int:
+    i = _require_int(val, name)
+    if i < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    return i
+
+
+def _validate_tiled_opt(tiled: Any) -> bool | str:
+    if isinstance(tiled, bool):
+        return tiled
+    if isinstance(tiled, str) and tiled in ("auto", "stitch"):
+        return tiled
+    raise ValueError(f"tiled must be False, True, 'auto', or 'stitch', got {tiled!r}")
+
+
+def _validate_reduce_opt(reduce: Any) -> str | Callable[[np.ndarray], float]:
+    if callable(reduce):
+        return reduce
+    if isinstance(reduce, str) and reduce.lower() in _BUILTIN_REDUCES:
+        return reduce.lower()
+    raise ValueError(
+        f"Unsupported reduce={reduce!r}; expected one of {sorted(_BUILTIN_REDUCES)} or a callable"
+    )
+
+
+def _validate_stitch_blend(blend: Any) -> str:
+    if not isinstance(blend, str) or blend.lower() not in _VALID_STITCH_BLENDS:
+        raise ValueError(
+            f"stitch_blend must be 'auto', 'linear', or 'crop', got {blend!r}"
+        )
+    return blend.lower()
+
+
+def _validate_variant_reach(vr: Any) -> int | tuple[int, int] | None:
+    if vr is None:
+        return None
+    if isinstance(vr, (tuple, list)):
+        if len(vr) != 2:
+            raise ValueError(f"variant_reach tuple must have length 2, got {vr!r}")
+        lo = _require_int(vr[0], "variant_reach[0]")
+        hi = _require_int(vr[1], "variant_reach[1]")
+        return (lo, hi)
+    return _require_nonneg_int(vr, "variant_reach")
 
 
 def _validate_vtrack_name(pm: Any, vtrack_name: str) -> None:
@@ -61,7 +127,7 @@ def _validate_vtrack_name(pm: Any, vtrack_name: str) -> None:
             )
 
 
-def _register_model_vtrack(
+def _build_model_vtrack_cfg(
     pm: Any,
     vtrack_name: str,
     *,
@@ -84,28 +150,61 @@ def _register_model_vtrack(
     sshift: int = 0,
     eshift: int = 0,
     variant_reach: int | tuple[int, int] | None = None,
-) -> None:
-    """Validate and insert a ``kind='model'`` entry into ``pymisha._shared._VTRACKS``."""
-    install(pm)
-    from pymisha import _shared
-
+) -> dict[str, Any]:
+    """Validate all parameters and build a ``kind='model'`` vtrack config dict
+    without mutating ``pymisha._shared._VTRACKS``."""
     _validate_vtrack_name(pm, vtrack_name)
+    if not isinstance(head, str) or not head:
+        raise ValueError(f"head must be a non-empty string, got {head!r}")
     if input_type not in ("seq", "tracks"):
         raise ValueError(f"input_type must be 'seq' or 'tracks', got {input_type!r}")
     if input_type == "tracks":
-        if not tracks:
+        if not tracks or not all(isinstance(t, str) and t for t in tracks):
             raise ValueError("tracks must be a non-empty list of track names when input_type='tracks'")
-        if track_binsize is None or int(track_binsize) <= 0:
-            raise ValueError("track_binsize must be a positive integer when input_type='tracks'")
+        tb = _require_pos_int(track_binsize, "track_binsize")
         if rc_average:
             raise ValueError("rc_average=True is only valid for input_type='seq'")
+    else:
+        tb = None if track_binsize is None else _require_pos_int(track_binsize, "track_binsize")
+
     if reduce_scope not in ("interval", "output_window"):
         raise ValueError(f"reduce_scope must be 'interval' or 'output_window', got {reduce_scope!r}")
 
-    w = int(window if window is not None else runner.in_window)
-    flank = int(tile_flank if tile_flank is not None else runner.tile_flank)
+    red_ok = _validate_reduce_opt(reduce)
+    tiled_ok = _validate_tiled_opt(tiled)
+    blend_ok = _validate_stitch_blend(stitch_blend)
+    bs_ok = _require_pos_int(batch_size, "batch_size")
+    ts_ok = _require_pos_int(tile_size, "tile_size")
+    sshift_ok = _require_int(sshift, "sshift")
+    eshift_ok = _require_int(eshift, "eshift")
+    vr_ok = _validate_variant_reach(variant_reach)
 
-    cfg: dict[str, Any] = {
+    default_w = getattr(runner, "in_window_bp", runner.in_window)
+    w = _require_pos_int(window if window is not None else default_w, "window")
+    if input_type == "tracks":
+        assert tb is not None
+        if w % tb != 0:
+            raise ValueError(f"Track-input window ({w}) must be divisible by track_binsize ({tb})")
+
+    flank = _require_nonneg_int(
+        tile_flank if tile_flank is not None else runner.tile_flank, "tile_flank"
+    )
+
+    ss_ok: int | None = None
+    if stitch_stride is not None:
+        ss_ok = _require_pos_int(stitch_stride, "stitch_stride")
+        out_bp = runner.out_window * runner.out_bin_size
+        if runner.out_window > 1 and ss_ok > out_bp:
+            raise ValueError(
+                f"stitch_stride must be in [1, {out_bp}] (model out_window={runner.out_window} × "
+                f"out_bin_size={runner.out_bin_size}), got {ss_ok}"
+            )
+        if ss_ok % runner.out_bin_size != 0:
+            raise ValueError(
+                f"stitch_stride ({ss_ok}) must be divisible by out_bin_size ({runner.out_bin_size})"
+            )
+
+    return {
         "kind": "model",
         "src": None,
         "func": "model",
@@ -115,8 +214,8 @@ def _register_model_vtrack(
             "window": w,
             "device": str(runner.device),
         },
-        "sshift": int(sshift),
-        "eshift": int(eshift),
+        "sshift": sshift_ok,
+        "eshift": eshift_ok,
         "filter": None,
         "filter_key": None,
         "filter_stats": None,
@@ -125,22 +224,46 @@ def _register_model_vtrack(
         "head": str(head),
         "input_type": input_type,
         "tracks": list(tracks) if tracks is not None else None,
-        "track_binsize": int(track_binsize) if track_binsize is not None else None,
+        "track_binsize": tb,
         "fill_nan": float(fill_nan),
         "window": w,
-        "reduce": reduce,
+        "reduce": red_ok,
         "reduce_scope": reduce_scope,
         "rc_average": bool(rc_average),
-        "batch_size": int(batch_size),
-        "tiled": tiled,
-        "tile_size": int(tile_size),
+        "batch_size": bs_ok,
+        "tiled": tiled_ok,
+        "tile_size": ts_ok,
         "tile_flank": flank,
-        "stitch_stride": int(stitch_stride) if stitch_stride is not None else None,
-        "stitch_blend": str(stitch_blend),
-        "variant_reach": variant_reach,
+        "stitch_stride": ss_ok,
+        "stitch_blend": blend_ok,
+        "variant_reach": vr_ok,
     }
-    _shared._VTRACKS[vtrack_name] = cfg
+
+
+def _commit_model_vtracks(pm: Any, entries: Sequence[tuple[str, dict[str, Any]]]) -> None:
+    """Atomically install validated ``(vtrack_name, cfg)`` entries into ``_shared._VTRACKS``."""
+    names = [name for name, _ in entries]
+    if len(set(names)) != len(names):
+        seen: set[str] = set()
+        dups = [n for n in names if (n in seen or seen.add(n))]
+        raise ValueError(f"Duplicate virtual track name(s) in registration: {dups}")
+
+    install(pm)
+    from pymisha import _shared
+
+    for vname, cfg in entries:
+        _shared._VTRACKS[vname] = cfg
     clear_model_cache()
+
+
+def _register_model_vtrack(
+    pm: Any,
+    vtrack_name: str,
+    **kwargs: Any,
+) -> None:
+    """Validate and insert a single ``kind='model'`` entry into ``pymisha._shared._VTRACKS``."""
+    cfg = _build_model_vtrack_cfg(pm, vtrack_name, **kwargs)
+    _commit_model_vtracks(pm, [(vtrack_name, cfg)])
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +313,7 @@ class GenericPyTorchRunner(ModelRunner):
         in_window: int,
         out_window: int | None = None,
         out_bin_size: int = 1,
+        in_bin_size: int = 1,
         output_transform: Callable[[Any], Any] | None = None,
         supports_tiled: bool = False,
         tile_flank: int | None = None,
@@ -201,6 +325,7 @@ class GenericPyTorchRunner(ModelRunner):
             in_window=in_window,
             out_window=out_window,
             out_bin_size=out_bin_size,
+            in_bin_size=in_bin_size,
             tile_flank=tile_flank,
             device=device,
             amp_dtype=amp_dtype,
@@ -267,7 +392,40 @@ class GenericPyTorchRunner(ModelRunner):
         x_t = torch.from_numpy(np.ascontiguousarray(x_tile_np, dtype=np.float32)).to(
             self.device, non_blocking=True
         )
-        crop_bins = flank // self.out_bin_size
+        total_in_bp = int(x_tile_np.shape[2])
+        tile_bp = total_in_bp - 2 * int(flank)
+        if tile_bp <= 0:
+            raise ValueError(f"Tile input length {total_in_bp} <= 2 * flank ({2 * int(flank)})")
+
+        # Account for the model's intrinsic per-side trim (e.g. valid convolutions
+        # where in_window > out_window * out_bin_size), matching window-mode geometry.
+        out_span_bp = self.out_window * self.out_bin_size
+        in_bp = self.in_window_bp
+        left_out = (self.out_window // 2) * self.out_bin_size
+        right_out = out_span_bp - left_out
+        half_in = in_bp // 2
+        trim_left_bp = half_in - left_out
+        trim_right_bp = (in_bp - half_in) - right_out
+        if trim_left_bp < 0 or trim_right_bp < 0:
+            raise ValueError(
+                f"Cannot tile model whose output span ({out_span_bp} bp) exceeds input window ({in_bp} bp)"
+            )
+        rem_left_bp = int(flank) - trim_left_bp
+        rem_right_bp = int(flank) - trim_right_bp
+        if rem_left_bp < 0 or rem_right_bp < 0:
+            raise ValueError(
+                f"tile_flank ({flank}) must be at least the model's intrinsic trim "
+                f"({max(trim_left_bp, trim_right_bp)} bp)"
+            )
+        if rem_left_bp % self.out_bin_size != 0 or rem_right_bp % self.out_bin_size != 0:
+            raise ValueError(
+                f"Remaining tile crop ({rem_left_bp}, {rem_right_bp}) bp must be divisible "
+                f"by out_bin_size ({self.out_bin_size})"
+            )
+        crop_left = rem_left_bp // self.out_bin_size
+        crop_right = rem_right_bp // self.out_bin_size
+        expected_bins = tile_bp // self.out_bin_size
+        exact_div = (tile_bp % self.out_bin_size) == 0
 
         def _crop_dict(d: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
             cropped: dict[str, np.ndarray] = {}
@@ -278,8 +436,25 @@ class GenericPyTorchRunner(ModelRunner):
                     arr_1d = arr
                 else:
                     raise ValueError(f"Tiled head {k!r} must have shape (1, L) or (L,), got {arr.shape}")
-                if crop_bins > 0:
-                    arr_1d = arr_1d[crop_bins:-crop_bins]
+                end_idx = len(arr_1d) - crop_right if crop_right > 0 else len(arr_1d)
+                if end_idx <= crop_left:
+                    raise ValueError(
+                        f"Tiled head {k!r} returned length {len(arr_1d)} which is too short for "
+                        f"crop_left={crop_left}, crop_right={crop_right} "
+                        f"(flank={flank}, intrinsic_trim=({trim_left_bp}, {trim_right_bp}))"
+                    )
+                arr_1d = arr_1d[crop_left:end_idx]
+                if exact_div and len(arr_1d) != expected_bins:
+                    raise ValueError(
+                        f"Tiled head {k!r} produced {len(arr_1d)} bins after cropping "
+                        f"(expected {expected_bins} for tile_bp={tile_bp}, out_bin_size={self.out_bin_size}, "
+                        f"intrinsic_trim=({trim_left_bp}, {trim_right_bp})). Verify out_window/out_bin_size."
+                    )
+                if not exact_div and len(arr_1d) < expected_bins:
+                    raise ValueError(
+                        f"Tiled head {k!r} produced {len(arr_1d)} bins (< expected {expected_bins}) "
+                        f"for tile_bp={tile_bp}, out_bin_size={self.out_bin_size}."
+                    )
                 cropped[k] = arr_1d
             return cropped
 
@@ -314,6 +489,7 @@ _CUTHEAD_EXACT_TILED_HEADS = {
     "log_beta_L_raw",
     "log_beta_R_raw",
 }
+_CUTHEAD_BANK_ONLY_HEADS = {"occ_dna_max", "occ_dna_sum"}
 _CUTHEAD_SCALAR_HEADS = {"log1p_count", "log_phys_rate"}
 _CUTHEAD_1D_HEADS = {
     "G",
@@ -357,18 +533,40 @@ def _import_cuthead_v4(cuthead_pkg_dir: str | None = None):
         return CutHeadV4
 
 
-def _validate_cuthead_head(head: str, K: int) -> None:
+def _validate_cuthead_head(head: str, K: int, *, has_bank: bool = True) -> None:
+    if not isinstance(head, str) or not head:
+        raise ValueError(f"CutHeadV4 head must be a non-empty string, got {head!r}")
+    if not has_bank and (head in _CUTHEAD_BANK_ONLY_HEADS or head.startswith("occ_dna:")):
+        raise ValueError(
+            f"CutHeadV4 head {head!r} requires a motif-bank model (model.bank is None)"
+        )
     if head in _CUTHEAD_SCALAR_HEADS or head in _CUTHEAD_1D_HEADS:
         return
     if head.startswith("occ_dna:"):
-        idx = int(head.split(":", 1)[1])
+        idx_str = head.split(":", 1)[1]
+        if not idx_str.isdigit():
+            raise ValueError(f"Invalid occ_dna filter index in {head!r}; expected 'occ_dna:<0..{K - 1}>'")
+        idx = int(idx_str)
         if 0 <= idx < K:
             return
         raise ValueError(f"occ_dna filter index {idx} out of range [0, {K})")
     raise ValueError(
         f"Unknown CutHeadV4 head {head!r}. Supported: "
-        f"{sorted(_CUTHEAD_SCALAR_HEADS | _CUTHEAD_1D_HEADS)} or 'occ_dna:<0..{K-1}>'"
+        f"{sorted(_CUTHEAD_SCALAR_HEADS | _CUTHEAD_1D_HEADS)} or 'occ_dna:<0..{K - 1}>'"
     )
+
+
+def _resolve_cuthead_cond(model: Any, cond: int | str) -> int:
+    if isinstance(cond, str):
+        cnames = list(getattr(model, "cond_names", []))
+        if cond not in cnames:
+            raise ValueError(f"Condition {cond!r} not in model.cond_names={cnames}")
+        return cnames.index(cond)
+    c = _require_int(cond, "cond")
+    n_cond = int(model.n_cond)
+    if not (0 <= c < n_cond):
+        raise ValueError(f"cond={c} out of range [0, {n_cond})")
+    return c
 
 
 def _coerce_numeric_bias_center(val: Any) -> float | None:
@@ -549,12 +747,14 @@ class CutHeadV4Runner(ModelRunner):
         amp_dtype: str | torch.dtype | None = None,
         cuthead_pkg_dir: str | None = None,
     ) -> None:
+        ckpt_path: str | None = None
         if isinstance(model_or_path, (str, os.PathLike)):
+            ckpt_path = str(model_or_path)
             CutHeadV4 = _import_cuthead_v4(cuthead_pkg_dir)
             dev_str = str(device)
             if dev_str.startswith("cuda") and not torch.cuda.is_available():
                 dev_str = "cpu"
-            model = CutHeadV4.load(str(model_or_path), device=dev_str)
+            model = CutHeadV4.load(ckpt_path, device=dev_str)
         else:
             model = model_or_path
 
@@ -567,21 +767,17 @@ class CutHeadV4Runner(ModelRunner):
             amp_dtype=amp_dtype,
             rc_swap_pairs=_CUTHEAD_RC_SWAPS,
         )
+        self.checkpoint_path = ckpt_path
         self.model = model.to(self.device)
         self.model.eval()
         # Pad irregular tail batches to fixed buckets on CUDA so CheriBlock
         # Triton megakernels never re-JIT for every tail batch size.
         self.pad_batch = self.device.type == "cuda"
 
-        if isinstance(cond, str):
-            cnames = list(getattr(self.model, "cond_names", []))
-            if cond not in cnames:
-                raise ValueError(f"Condition {cond!r} not in model.cond_names={cnames}")
-            self.cond = cnames.index(cond)
-        else:
-            self.cond = int(cond)
-            if not (0 <= self.cond < int(self.model.n_cond)):
-                raise ValueError(f"cond={self.cond} out of range [0, {self.model.n_cond})")
+        self.cond = _resolve_cuthead_cond(self.model, cond)
+        self._has_bank = getattr(self.model, "bank", None) is not None
+        self._K = int(getattr(self.model, "K", 0)) if self._has_bank else 0
+        self._count_head_mode = str(getattr(self.model, "count_head_mode", "linear"))
 
         # MNase bias centering policy: validate bias_center regardless of checkpoint mode
         model_center_mode = getattr(self.model.mnase_bias, "center_mode", "batch")
@@ -630,9 +826,38 @@ class CutHeadV4Runner(ModelRunner):
                 stacklevel=2,
             )
 
-        # Check whether V4Physics.marginal_1d_probs accepts log_R_sharp (newer CutHeadV4)
+        self._inspect_physics_signature()
+
+    def _inspect_physics_signature(self) -> None:
         phys_sig = inspect.signature(self.model.physics_c[self.cond].marginal_1d_probs)
         self._marginal_takes_log_r_sharp = "log_R_sharp" in phys_sig.parameters
+        self._marginal_takes_log_w4 = "log_w4" in phys_sig.parameters
+
+    def _with_cond(self, new_cond: int) -> CutHeadV4Runner:
+        """Create a lightweight weight-sharing view targeting *new_cond* without duplicating weights."""
+        view = object.__new__(CutHeadV4Runner)
+        ModelRunner.__init__(
+            view,
+            in_window=self.in_window,
+            out_window=self.out_window,
+            out_bin_size=self.out_bin_size,
+            in_bin_size=self.in_bin_size,
+            tile_flank=self.tile_flank,
+            device=self.device,
+            amp_dtype=self.amp_dtype,
+            rc_swap_pairs=self.rc_swap_pairs,
+        )
+        view.checkpoint_path = self.checkpoint_path
+        view.model = self.model
+        view.pad_batch = self.pad_batch
+        view.cond = int(new_cond)
+        view._has_bank = self._has_bank
+        view._K = self._K
+        view._count_head_mode = self._count_head_mode
+        view._fixed_bias_mean = self._fixed_bias_mean
+        view._requires_bias_center = self._requires_bias_center
+        view._inspect_physics_signature()
+        return view
 
     def _check_bias_center_for_heads(self, heads: Sequence[str]) -> None:
         if not self._requires_bias_center:
@@ -661,19 +886,17 @@ class CutHeadV4Runner(ModelRunner):
         return self.model.mnase_bias(x_f)
 
     def _compute_base_fields(self, x_t: torch.Tensor):
+        # Always delegate to the installed model's base_fields() and preserve its full
+        # return tuple (e.g. 7-tuple legacy or 8-tuple with h_lse, bank or local_heads,
+        # nuc hazard, coop), substituting only the calibrated bias pair when needed.
+        base = self.model.base_fields(x_t)
         if self._fixed_bias_mean is None:
-            return self.model.base_fields(x_t)
-        h = self.model.backbone(x_t)
-        h_out = h[:, :, 557:1557]
-        h_pool = h_out.float().mean(dim=-1)
-        O = self.model.openness(h)
+            return base
         log_bL, log_bR = self._compute_mnase_bias(x_t.float())
-        occ_dna = self.model.bank.occupancy_dna(x_t)
-        if self.model.nuc:
-            P_nuc, N_occ = self.model.nuc_protection(h)
-        else:
-            P_nuc, N_occ = None, None
-        return O, log_bL, log_bR, occ_dna, P_nuc, N_occ, h_pool
+        out = list(base)
+        out[1] = log_bL
+        out[2] = log_bR
+        return tuple(out)
 
     def supports_tiled_heads(self, heads: Sequence[str], *, strict: bool = True) -> bool:
         """Check whether *heads* may use contiguous large-tile mode.
@@ -685,7 +908,15 @@ class CutHeadV4Runner(ModelRunner):
         """
         if any(h in _CUTHEAD_WINDOW_ONLY_HEADS for h in heads):
             return False
+        if "log1p_count" in heads and self._count_head_mode != "linear":
+            return False
+        if not self._has_bank and any(
+            h in _CUTHEAD_BANK_ONLY_HEADS or h.startswith("occ_dna:") for h in heads
+        ):
+            return False
         if strict:
+            if not self._has_bank:
+                return all(h in {"log_beta_L_raw", "log_beta_R_raw"} for h in heads)
             return all(
                 (h in _CUTHEAD_EXACT_TILED_HEADS) or h.startswith("occ_dna:")
                 for h in heads
@@ -694,14 +925,15 @@ class CutHeadV4Runner(ModelRunner):
 
     def _forward_windows_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, np.ndarray]:
         self._check_bias_center_for_heads(heads)
-        need_physics = any(
+        need_biophys_count = ("log1p_count" in heads) and (self._count_head_mode != "linear")
+        need_physics = need_biophys_count or any(
             h in {"E", "A", "lam_int", "prob_left", "prob_right", "log_phys_rate"}
             for h in heads
         )
         need_prob_marginals = any(h in {"prob_left", "prob_right"} for h in heads)
         need_backbone = need_physics or any(
             h in {"log1p_count", "O", "G", "P", "P_motif", "P_nuc"} for h in heads
-        )
+        ) or (not self._has_bank and "G_local" in heads)
         need_centered_bias = need_physics or any(
             h in {"log_beta_L", "log_beta_R"} for h in heads
         )
@@ -712,7 +944,7 @@ class CutHeadV4Runner(ModelRunner):
             for h in heads
         )
         need_bank_fields = need_physics or any(
-            h in {"G", "G_local", "P", "P_motif", "P_nuc"} for h in heads
+            h in {"G", "G_local", "P", "P_motif"} for h in heads
         )
 
         sl = slice(557, 1557)  # TRIM : TRIM + OUT_WINDOW
@@ -728,7 +960,7 @@ class CutHeadV4Runner(ModelRunner):
                     raw["log_beta_R_raw"] = lbR_raw[:, sl].float()
 
             if not need_backbone and not need_centered_bias:
-                if need_occ:
+                if need_occ and self._has_bank:
                     occ_dna = self.model.bank.occupancy_dna(x_t)
                     if "occ_dna_max" in heads:
                         raw["occ_dna_max"] = occ_dna[:, :, sl].float().max(dim=1).values
@@ -744,9 +976,13 @@ class CutHeadV4Runner(ModelRunner):
                 return {h: raw[h].detach().cpu().numpy() for h in heads}
 
             base = self._compute_base_fields(x_t)
-            O, log_bL, log_bR, occ_dna, P_nuc, _N_occ, h_pool = base
+            if len(base) < 7:
+                raise RuntimeError(
+                    f"Unsupported CutHeadV4.base_fields() return length {len(base)} (expected >= 7)"
+                )
+            O, log_bL, log_bR, local_slot, P_nuc, _nuc_aux, h_pool = base[:7]
 
-            if "log1p_count" in heads:
+            if "log1p_count" in heads and not need_physics:
                 raw["log1p_count"] = self.model.count_heads[self.cond](h_pool).squeeze(-1).float()
             if "O" in heads:
                 raw["O"] = O[:, sl].float()
@@ -754,14 +990,15 @@ class CutHeadV4Runner(ModelRunner):
                 raw["log_beta_L"] = log_bL[:, sl].float()
             if "log_beta_R" in heads:
                 raw["log_beta_R"] = log_bR[:, sl].float()
-            if "occ_dna_max" in heads:
-                raw["occ_dna_max"] = occ_dna[:, :, sl].float().max(dim=1).values
-            if "occ_dna_sum" in heads:
-                raw["occ_dna_sum"] = occ_dna[:, :, sl].float().sum(dim=1)
-            for h in heads:
-                if h.startswith("occ_dna:"):
-                    k = int(h.split(":", 1)[1])
-                    raw[h] = occ_dna[:, k, sl].float()
+            if self._has_bank:
+                if "occ_dna_max" in heads:
+                    raw["occ_dna_max"] = local_slot[:, :, sl].float().max(dim=1).values
+                if "occ_dna_sum" in heads:
+                    raw["occ_dna_sum"] = local_slot[:, :, sl].float().sum(dim=1)
+                for h in heads:
+                    if h.startswith("occ_dna:"):
+                        k = int(h.split(":", 1)[1])
+                        raw[h] = local_slot[:, k, sl].float()
 
             if need_physics:
                 logits_2d, plc, tr = self.model.forward_cond(base, c=self.cond, return_tracks=True)
@@ -774,30 +1011,38 @@ class CutHeadV4Runner(ModelRunner):
                         raw[k] = tr[k].float()
                 if need_prob_marginals:
                     phys = self.model.physics_c[self.cond]
+                    mkw: dict[str, Any] = {}
                     if self._marginal_takes_log_r_sharp:
-                        marg = phys.marginal_1d_probs(logits_2d, log_R_sharp=tr.get("log_R_sharp"))
-                    else:
-                        marg = phys.marginal_1d_probs(logits_2d)
+                        mkw["log_R_sharp"] = tr.get("log_R_sharp")
+                    if self._marginal_takes_log_w4:
+                        mkw["log_w4"] = tr.get("log_w4")
+                    marg = phys.marginal_1d_probs(logits_2d, **mkw)
                     if "prob_left" in heads:
                         raw["prob_left"] = marg[:, 0, :].float()
                     if "prob_right" in heads:
                         raw["prob_right"] = marg[:, 1, :].float()
-            elif need_bank_fields:
-                G_local, P_motif, _ = self.model.bank.fields(occ_dna, O, c=self.cond)
-                P_total = (1.0 - (1.0 - P_motif) * (1.0 - P_nuc)) if P_nuc is not None else P_motif
-                G = O * G_local
-                if "G" in heads:
-                    raw["G"] = G[:, sl].float()
-                if "G_local" in heads:
-                    raw["G_local"] = G_local[:, sl].float()
-                if "P_motif" in heads:
-                    raw["P_motif"] = P_motif[:, sl].float()
-                if "P" in heads:
-                    raw["P"] = P_total[:, sl].float()
+            else:
                 if "P_nuc" in heads:
                     raw["P_nuc"] = (
-                        P_nuc[:, sl] if P_nuc is not None else torch.zeros_like(P_motif[:, sl])
+                        P_nuc[:, sl] if P_nuc is not None else torch.zeros_like(O[:, sl])
                     ).float()
+                if need_bank_fields:
+                    if self._has_bank:
+                        G_local, P_motif, _ = self.model.bank.fields(local_slot, O, c=self.cond)
+                    else:
+                        G_local, P_motif, _, _, _ = self.model.local_heads.fields(
+                            local_slot, O, c=self.cond
+                        )
+                    P_total = (1.0 - (1.0 - P_motif) * (1.0 - P_nuc)) if P_nuc is not None else P_motif
+                    G = O * G_local
+                    if "G" in heads:
+                        raw["G"] = G[:, sl].float()
+                    if "G_local" in heads:
+                        raw["G_local"] = G_local[:, sl].float()
+                    if "P_motif" in heads:
+                        raw["P_motif"] = P_motif[:, sl].float()
+                    if "P" in heads:
+                        raw["P"] = P_total[:, sl].float()
 
         return {h: raw[h].detach().cpu().numpy() for h in heads}
 
@@ -809,7 +1054,7 @@ class CutHeadV4Runner(ModelRunner):
         rc_average: bool = False,
     ) -> dict[str, np.ndarray]:
         for h in heads:
-            _validate_cuthead_head(h, int(self.model.K))
+            _validate_cuthead_head(h, self._K, has_bank=self._has_bank)
         needed = sorted(
             set(heads)
             | ({self.rc_swap_pairs[h] for h in heads if h in self.rc_swap_pairs} if rc_average else set())
@@ -842,13 +1087,22 @@ class CutHeadV4Runner(ModelRunner):
             raise ValueError(f"Tile input length {total_len} <= 2 * flank ({2 * flank})")
         sl = slice(flank, flank + tile_bp)
 
-        need_backbone = any(
-            h in {"log1p_count", "O", "G", "P", "P_motif", "P_nuc", "E", "A", "lam_int"}
+        if "log1p_count" in heads and self._count_head_mode != "linear":
+            raise ValueError(
+                f"Tiled log1p_count is only supported for count_head_mode='linear' "
+                f"(model uses {self._count_head_mode!r}); use tiled='stitch' or tiled=False."
+            )
+
+        need_nuc = bool(getattr(self.model, "nuc", False)) and any(
+            k in heads for k in {"P", "P_nuc", "E", "lam_int"}
+        )
+        need_backbone = need_nuc or any(
+            h in {"log1p_count", "O", "G", "P", "P_motif", "E", "A", "lam_int"}
             for h in heads
         )
         need_bias = any(h in {"log_beta_L", "log_beta_R", "lam_int"} for h in heads)
         need_raw_bias = any(h in {"log_beta_L_raw", "log_beta_R_raw"} for h in heads)
-        need_occ = any(
+        need_local = any(
             h in {"G", "G_local", "P", "P_motif", "E", "A", "lam_int", "occ_dna_max", "occ_dna_sum"}
             or h.startswith("occ_dna:")
             for h in heads
@@ -899,36 +1153,55 @@ class CutHeadV4Runner(ModelRunner):
                 if "log_beta_R" in heads:
                     raw["log_beta_R"] = log_bR[0, sl].float()
 
-            occ_dna = None
-            if need_occ:
-                occ_dna = self.model.bank.occupancy_dna(x_t)
-                if "occ_dna_max" in heads:
-                    raw["occ_dna_max"] = occ_dna[0, :, sl].float().max(dim=0).values
-                if "occ_dna_sum" in heads:
-                    raw["occ_dna_sum"] = occ_dna[0, :, sl].float().sum(dim=0)
-                for h in heads:
-                    if h.startswith("occ_dna:"):
-                        k = int(h.split(":", 1)[1])
-                        raw[h] = occ_dna[0, k, sl].float()
+            local_slot = None
+            if need_local:
+                if self._has_bank:
+                    local_slot = self.model.bank.occupancy_dna(x_t)
+                    if "occ_dna_max" in heads:
+                        raw["occ_dna_max"] = local_slot[0, :, sl].float().max(dim=0).values
+                    if "occ_dna_sum" in heads:
+                        raw["occ_dna_sum"] = local_slot[0, :, sl].float().sum(dim=0)
+                    for h in heads:
+                        if h.startswith("occ_dna:"):
+                            k = int(h.split(":", 1)[1])
+                            raw[h] = local_slot[0, k, sl].float()
+                else:
+                    local_slot = self.model.local_heads.dna_raw(x_t)
 
             P_nuc = None
-            if self.model.nuc and h_feat is not None and any(k in heads for k in {"P", "P_nuc", "E", "lam_int"}):
+            if need_nuc and h_feat is not None:
                 P_nuc, _ = self.model.nuc_protection(h_feat)
+
+            if "P_nuc" in heads:
+                if P_nuc is not None:
+                    raw["P_nuc"] = P_nuc[0, sl].float()
+                else:
+                    raw["P_nuc"] = torch.zeros(tile_bp, device=self.device, dtype=torch.float32)
 
             if O is not None and "O" in heads:
                 raw["O"] = O[0, sl].float()
 
             if need_bank_fields:
-                assert occ_dna is not None
+                assert local_slot is not None
                 O_for_bank = O
                 if O_for_bank is None:
+                    o_ref_val = (
+                        float(self.model.bank.o_ref.item())
+                        if self._has_bank
+                        else float(self.model.local_heads.o_ref.item())
+                    )
                     O_for_bank = torch.full(
                         (1, total_len),
-                        float(self.model.bank.o_ref.item()),
+                        o_ref_val,
                         device=self.device,
                         dtype=torch.float32,
                     )
-                G_local, P_motif, _ = self.model.bank.fields(occ_dna, O_for_bank, c=self.cond)
+                if self._has_bank:
+                    G_local, P_motif, _ = self.model.bank.fields(local_slot, O_for_bank, c=self.cond)
+                else:
+                    G_local, P_motif, _, _, _ = self.model.local_heads.fields(
+                        local_slot, O_for_bank, c=self.cond
+                    )
                 P_total = (1.0 - (1.0 - P_motif) * (1.0 - P_nuc)) if P_nuc is not None else P_motif
                 G = O_for_bank * G_local
 
@@ -940,10 +1213,6 @@ class CutHeadV4Runner(ModelRunner):
                     raw["P_motif"] = P_motif[0, sl].float()
                 if "P" in heads:
                     raw["P"] = P_total[0, sl].float()
-                if "P_nuc" in heads:
-                    raw["P_nuc"] = (
-                        P_nuc[0, sl] if P_nuc is not None else torch.zeros_like(P_motif[0, sl])
-                    ).float()
 
                 E = (1.0 - P_total.float()).clamp(min=1e-4)
                 if "E" in heads:
@@ -965,14 +1234,20 @@ class CutHeadV4Runner(ModelRunner):
                             raw["A"] = A[0, sl]
                         if "lam_int" in heads:
                             assert log_bL is not None and log_bR is not None
-                            if getattr(phys, "right_end_mode", "legacy") == "exact":
+                            rem = str(getattr(phys, "right_end_mode", "legacy"))
+                            if rem in ("exact", "exact_joint"):
                                 beta_bond = torch.exp(0.5 * (log_bL[:, 1:].float() + log_bR[:, :-1].float()))
                                 A_bond = 0.5 * (A[:, :-1] + A[:, 1:])
                                 E_bond = 0.5 * (E[:, :-1] + E[:, 1:])
                                 lam_int = F.pad(A_bond * E_bond * beta_bond, (0, 1))
-                            else:
+                            elif rem == "legacy":
                                 beta_mid = torch.exp(0.5 * (log_bL.float() + log_bR.float()))
                                 lam_int = A * E * beta_mid
+                            else:
+                                raise NotImplementedError(
+                                    f"Tiled lam_int does not support right_end_mode={rem!r}; "
+                                    "use tiled='stitch' or tiled=False."
+                                )
                             raw["lam_int"] = lam_int[0, sl]
 
         return {h: raw[h].detach().cpu().numpy() for h in heads}
@@ -986,7 +1261,7 @@ class CutHeadV4Runner(ModelRunner):
         rc_average: bool = False,
     ) -> dict[str, np.ndarray]:
         for h in heads:
-            _validate_cuthead_head(h, int(self.model.K))
+            _validate_cuthead_head(h, self._K, has_bank=self._has_bank)
             if h in _CUTHEAD_WINDOW_ONLY_HEADS:
                 raise ValueError(f"CutHeadV4 head {h!r} is window-normalized and does not support tiled=True")
         needed = sorted(
@@ -1022,28 +1297,83 @@ def _resolve_cherimoya_group_span(
     one joint softmax across ``(group_width * out_length)`` so the group's channels
     sum to 1.0 in probability and ``expm1(count)`` in expected counts.
     """
+    t = _require_nonneg_int(track_idx, "track_idx")
     sgs = getattr(model, "signal_groups", None)
     if not sgs:
-        g = int(track_idx) if group_idx is None else int(group_idx)
-        return g, int(track_idx), int(track_idx) + 1
+        g = t if group_idx is None else _require_nonneg_int(group_idx, "group_idx")
+        return g, t, t + 1
     if group_idx is not None:
-        g = int(group_idx)
+        g = _require_nonneg_int(group_idx, "group_idx")
         if not (0 <= g < len(sgs)):
             raise ValueError(f"group_idx={g} out of range for model.signal_groups={list(sgs)}")
         start = sum(int(w) for w in sgs[:g])
         end = start + int(sgs[g])
-        if start <= track_idx < end:
-            return g, start, end
-        return g, int(track_idx), int(track_idx) + 1
+        if not (start <= t < end):
+            raise ValueError(
+                f"track_idx={t} does not belong to group_idx={g} "
+                f"(group channel span is [{start}, {end}) in signal_groups={list(sgs)})"
+            )
+        return g, start, end
     offset = 0
     for g_idx, width in enumerate(sgs):
         w = int(width)
-        if offset <= track_idx < offset + w:
+        if offset <= t < offset + w:
             return g_idx, offset, offset + w
         offset += w
     raise ValueError(
-        f"track_idx={track_idx} out of range for model.signal_groups={list(sgs)}"
+        f"track_idx={t} out of range for model.signal_groups={list(sgs)}"
     )
+
+
+def _validate_cherimoya_head(head: str) -> None:
+    if not isinstance(head, str) or head not in _CHERIMOYA_HEADS:
+        raise ValueError(
+            f"Unknown Cherimoya head {head!r}. Supported: {sorted(_CHERIMOYA_HEADS)}"
+        )
+
+
+def _load_cherimoya_checkpoint(
+    path: str,
+    *,
+    device_str: str,
+    allow_unsafe_pickle: bool = False,
+) -> nn.Module:
+    """Safely load a Cherimoya checkpoint using ``weights_only=True`` first.
+
+    Modern Cherimoya checkpoints (``{'config': ..., 'state_dict': ...}``) are
+    loaded in a single ``weights_only=True`` read without arbitrary pickle code
+    execution. Legacy full-module pickled checkpoints require explicit
+    ``allow_unsafe_pickle=True``.
+    """
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        if not allow_unsafe_pickle:
+            raise ValueError(
+                f"Checkpoint {path!r} could not be loaded with weights_only=True "
+                "(it may be a legacy pickled nn.Module checkpoint or an untrusted file). "
+                "If you trust this checkpoint file, pass allow_unsafe_pickle=True."
+            ) from exc
+        loaded = torch.load(path, map_location="cpu", weights_only=False)
+        if isinstance(loaded, nn.Module):
+            return loaded.to(device_str)
+        if isinstance(loaded, dict) and "config" in loaded and "state_dict" in loaded:
+            payload = loaded
+        else:
+            raise ValueError(f"Unrecognized Cherimoya checkpoint format in {path!r}") from exc
+
+    if isinstance(payload, dict) and "config" in payload and "state_dict" in payload:
+        from cherimoya import Cherimoya
+
+        init_sig = inspect.signature(Cherimoya.__init__)
+        cfg = dict(payload["config"])
+        if "compile" in init_sig.parameters:
+            cfg["compile"] = False
+        model = Cherimoya(**cfg)
+        model.load_state_dict(payload["state_dict"])
+        return model.to(device_str)
+
+    raise ValueError(f"Unrecognized Cherimoya checkpoint format in {path!r}")
 
 
 class CherimoyaRunner(ModelRunner):
@@ -1052,7 +1382,7 @@ class CherimoyaRunner(ModelRunner):
     Exposes heads:
     - ``"count"``: scalar predicted log-count per window (shape ``(B,)``)
     - ``"profile"``: raw 1 bp profile logits (shape ``(B, out_window)``)
-    - ``"profile_prob"``: softmax probabilities over ``out_window``
+    - ``"profile_prob"``: softmax probabilities over ``out_window`` (joint across group)
     - ``"profile_counts"``: ``profile_prob * expm1(count)`` (predicted 1 bp counts)
     """
 
@@ -1066,46 +1396,82 @@ class CherimoyaRunner(ModelRunner):
         group_idx: int | None = None,
         device: str | torch.device = "cuda",
         amp_dtype: str | torch.dtype | None = None,
+        allow_unsafe_pickle: bool = False,
     ) -> None:
+        ckpt_path: str | None = None
         if isinstance(model_or_path, (str, os.PathLike)):
+            ckpt_path = str(model_or_path)
             dev_str = str(device)
             if dev_str.startswith("cuda") and not torch.cuda.is_available():
                 dev_str = "cpu"
-            loaded = torch.load(str(model_or_path), map_location="cpu", weights_only=False)
-            if isinstance(loaded, dict) and "config" in loaded and "state_dict" in loaded:
-                from cherimoya import Cherimoya
-                model = Cherimoya.load(str(model_or_path), device=dev_str, compile=False)
-            elif isinstance(loaded, nn.Module):
-                model = loaded
-            else:
-                raise ValueError(
-                    f"Unrecognized Cherimoya checkpoint format in {model_or_path!r}"
-                )
+            model = _load_cherimoya_checkpoint(
+                ckpt_path,
+                device_str=dev_str,
+                allow_unsafe_pickle=allow_unsafe_pickle,
+            )
         else:
             model = model_or_path
         super().__init__(
             in_window=in_window,
             out_window=out_window,
             out_bin_size=1,
-            tile_flank=in_window // 2,
+            tile_flank=int(in_window) // 2,
             device=device,
             amp_dtype=amp_dtype,
         )
+        self.checkpoint_path = ckpt_path
         self.model = model.to(self.device)
         self.model.eval()
         self.pad_batch = self.device.type == "cuda"
-        self.track_idx = int(track_idx)
+        self.track_idx = _require_nonneg_int(track_idx, "track_idx")
         self.group_idx, self._group_start, self._group_end = _resolve_cherimoya_group_span(
             self.model, self.track_idx, group_idx
         )
+        # Mirror cherimoya.io.channel_permutation_from_groups: within each signal group,
+        # RC reverses channel order (singleton stays fixed; stranded (+, -) swaps to (-, +)).
+        self._rc_partner_track_idx = self._group_start + self._group_end - 1 - self.track_idx
 
-    def _run_once(self, x_t: torch.Tensor, heads: Sequence[str]) -> dict[str, np.ndarray]:
+    def _with_channel(self, track_idx: int, group_idx: int | None) -> CherimoyaRunner:
+        """Create a lightweight weight-sharing view selecting *(track_idx, group_idx)*."""
+        g, g_start, g_end = _resolve_cherimoya_group_span(self.model, track_idx, group_idx)
+        view = object.__new__(CherimoyaRunner)
+        ModelRunner.__init__(
+            view,
+            in_window=self.in_window,
+            out_window=self.out_window,
+            out_bin_size=self.out_bin_size,
+            in_bin_size=self.in_bin_size,
+            tile_flank=self.tile_flank,
+            device=self.device,
+            amp_dtype=self.amp_dtype,
+            rc_swap_pairs=self.rc_swap_pairs,
+        )
+        view.checkpoint_path = self.checkpoint_path
+        view.model = self.model
+        view.pad_batch = self.pad_batch
+        view.track_idx = int(track_idx)
+        view.group_idx = g
+        view._group_start = g_start
+        view._group_end = g_end
+        view._rc_partner_track_idx = g_start + g_end - 1 - int(track_idx)
+        return view
+
+    def _run_once(
+        self,
+        x_t: torch.Tensor,
+        heads: Sequence[str],
+        *,
+        is_rc: bool = False,
+    ) -> dict[str, np.ndarray]:
+        for h in heads:
+            _validate_cherimoya_head(h)
+        sel_track = self._rc_partner_track_idx if is_rc else self.track_idx
         with torch.inference_mode(), self._autocast_ctx():
             y_prof_all, y_cnt = self.model(x_t)
             y_prof_all = y_prof_all.float()
             y_cnt = y_cnt.float()
             if y_prof_all.ndim == 3:
-                y_prof = y_prof_all[:, self.track_idx, :]
+                y_prof = y_prof_all[:, sel_track, :]
             else:
                 y_prof = y_prof_all
             if y_cnt.ndim == 2:
@@ -1123,7 +1489,7 @@ class CherimoyaRunner(ModelRunner):
                     grp = y_prof_all[:, g_start:g_end, :]
                     b_sz, g_w, seq_l = grp.shape
                     grp_prob = F.softmax(grp.reshape(b_sz, g_w * seq_l), dim=-1).reshape(b_sz, g_w, seq_l)
-                    prob = grp_prob[:, self.track_idx - g_start, :]
+                    prob = grp_prob[:, sel_track - g_start, :]
                 else:
                     prob = F.softmax(y_prof, dim=-1)
                 if "profile_prob" in heads:
@@ -1139,16 +1505,18 @@ class CherimoyaRunner(ModelRunner):
         *,
         rc_average: bool = False,
     ) -> dict[str, np.ndarray]:
+        for h in heads:
+            _validate_cherimoya_head(h)
         x_t = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32)).to(
             self.device, non_blocking=True
         )
-        fwd = self._run_once(x_t, heads)
+        fwd = self._run_once(x_t, heads, is_rc=False)
         self.n_forward_passes += 1
         self.n_windows_scored += len(x_np)
         if not rc_average:
             return fwd
         x_rc = x_t.flip(dims=(1, 2))
-        rev = self._run_once(x_rc, heads)
+        rev = self._run_once(x_rc, heads, is_rc=True)
         self.n_forward_passes += 1
         return self._combine_rc_dict(fwd, rev, heads, is_tile=False)
 
@@ -1195,27 +1563,73 @@ def gvtrack_create_model(
     """
     import pymisha as pm
 
+    if input_type not in ("seq", "tracks"):
+        raise ValueError(f"input_type must be 'seq' or 'tracks', got {input_type!r}")
+
     if isinstance(model, ModelRunner):
         runner = model
+        if output_transform is not None:
+            raise ValueError(
+                "output_transform cannot be passed when reusing an existing ModelRunner"
+            )
+        if out_window is not None and _require_pos_int(out_window, "out_window") != runner.out_window:
+            raise ValueError(
+                f"out_window={out_window} conflicts with reused runner.out_window={runner.out_window}"
+            )
+        if out_bin_size is not None and _require_pos_int(out_bin_size, "out_bin_size") != runner.out_bin_size:
+            raise ValueError(
+                f"out_bin_size={out_bin_size} conflicts with reused runner.out_bin_size={runner.out_bin_size}"
+            )
+        if input_type == "tracks":
+            if track_binsize is None:
+                resolved_tb = runner.in_bin_size
+            else:
+                resolved_tb = _require_pos_int(track_binsize, "track_binsize")
+                if resolved_tb != runner.in_bin_size:
+                    raise ValueError(
+                        f"track_binsize={resolved_tb} conflicts with reused runner.in_bin_size={runner.in_bin_size}"
+                    )
+        else:
+            resolved_tb = track_binsize
+            if runner.in_bin_size != 1:
+                raise ValueError(
+                    f"Cannot reuse a track-input runner (in_bin_size={runner.in_bin_size}) "
+                    "with input_type='seq'"
+                )
+        resolved_window = runner.in_window_bp if window is None else _require_pos_int(window, "window")
+        if resolved_window != runner.in_window_bp:
+            raise ValueError(
+                f"window={resolved_window} bp conflicts with reused runner genomic window "
+                f"({runner.in_window_bp} bp = {runner.in_window} × {runner.in_bin_size} bp)"
+            )
     else:
         if window is None:
             raise ValueError("window (in bp) must be specified when passing a raw nn.Module / callable")
+        w_bp = _require_pos_int(window, "window")
         if input_type == "tracks":
-            if track_binsize is None or int(track_binsize) <= 0:
-                raise ValueError("track_binsize must be a positive integer when input_type='tracks'")
-            in_len = window // int(track_binsize)
-            resolved_out_bin = int(track_binsize) if out_bin_size is None else int(out_bin_size)
-            resolved_out_win = in_len if out_window is None else int(out_window)
+            resolved_tb = _require_pos_int(track_binsize, "track_binsize")
+            if w_bp % resolved_tb != 0:
+                raise ValueError(
+                    f"Track-input window ({w_bp}) must be divisible by track_binsize ({resolved_tb})"
+                )
+            in_len = w_bp // resolved_tb
+            in_bin = resolved_tb
+            resolved_out_bin = resolved_tb if out_bin_size is None else _require_pos_int(out_bin_size, "out_bin_size")
+            resolved_out_win = in_len if out_window is None else _require_pos_int(out_window, "out_window")
         else:
-            in_len = int(window)
-            resolved_out_bin = 1 if out_bin_size is None else int(out_bin_size)
-            resolved_out_win = in_len if out_window is None else int(out_window)
+            resolved_tb = None if track_binsize is None else _require_pos_int(track_binsize, "track_binsize")
+            in_len = w_bp
+            in_bin = 1
+            resolved_out_bin = 1 if out_bin_size is None else _require_pos_int(out_bin_size, "out_bin_size")
+            resolved_out_win = in_len if out_window is None else _require_pos_int(out_window, "out_window")
 
+        resolved_window = w_bp
         runner = GenericPyTorchRunner(
             model,
             in_window=in_len,
             out_window=resolved_out_win,
             out_bin_size=resolved_out_bin,
+            in_bin_size=in_bin,
             output_transform=output_transform,
             supports_tiled=supports_tiled,
             tile_flank=tile_flank,
@@ -1230,9 +1644,9 @@ def gvtrack_create_model(
         head=head,
         input_type=input_type,
         tracks=tracks,
-        track_binsize=track_binsize,
+        track_binsize=resolved_tb,
         fill_nan=fill_nan,
-        window=window if window is not None else runner.in_window,
+        window=resolved_window,
         reduce=reduce,
         reduce_scope=reduce_scope,
         rc_average=rc_average,
@@ -1254,8 +1668,8 @@ def gvtrack_create_cuthead(
     model_or_path: Any,
     *,
     heads: Sequence[str] = ("log1p_count", "G", "P_motif", "O", "A"),
-    cond: int | str = 0,
-    bias_center: str | float | None = None,
+    cond: int | str = _UNSET,
+    bias_center: str | float | None = _UNSET,
     reduce: str | dict[str, str] = "mean",
     reduce_scope: str = "interval",
     rc_average: bool = False,
@@ -1275,17 +1689,22 @@ def gvtrack_create_cuthead(
     import pymisha as pm
 
     if isinstance(model_or_path, CutHeadV4Runner):
-        if bias_center is not None:
+        if bias_center is not _UNSET and bias_center is not None:
             raise ValueError(
                 "bias_center cannot be passed to gvtrack_create_cuthead() when passing an "
                 "already-constructed CutHeadV4Runner; set bias_center on CutHeadV4Runner(...) instead."
             )
-        runner = model_or_path
+        base_runner = model_or_path
+        if cond is _UNSET:
+            runner = base_runner
+        else:
+            req_cond = _resolve_cuthead_cond(base_runner.model, cond)
+            runner = base_runner if req_cond == base_runner.cond else base_runner._with_cond(req_cond)
     else:
         runner = CutHeadV4Runner(
             model_or_path,
-            cond=cond,
-            bias_center=bias_center,
+            cond=0 if cond is _UNSET else cond,
+            bias_center=None if bias_center is _UNSET else bias_center,
             device=device,
             amp_dtype=amp_dtype,
             cuthead_pkg_dir=cuthead_pkg_dir,
@@ -1293,40 +1712,47 @@ def gvtrack_create_cuthead(
 
     single_str = isinstance(heads, str)
     head_list = [heads] if single_str else list(heads)
-    runner._check_bias_center_for_heads(head_list)
-    created: list[str] = []
+    if not head_list:
+        raise ValueError("heads must be non-empty")
 
+    tiled_ok = _validate_tiled_opt(tiled)
     for h in head_list:
-        _validate_cuthead_head(h, int(runner.model.K))
+        _validate_cuthead_head(h, runner._K, has_bank=runner._has_bank)
+    runner._check_bias_center_for_heads(head_list)
+
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for h in head_list:
         vname = prefix if single_str else f"{prefix}_{h.replace(':', '_')}"
         if isinstance(reduce, dict):
             h_reduce = reduce.get(h, "center" if h in _CUTHEAD_SCALAR_HEADS else "mean")
         else:
             h_reduce = "center" if h in _CUTHEAD_SCALAR_HEADS else reduce
-        h_tiled = False if (h in _CUTHEAD_WINDOW_ONLY_HEADS and tiled is True) else tiled
+        h_tiled = False if (h in _CUTHEAD_WINDOW_ONLY_HEADS and tiled_ok is True) else tiled_ok
 
-        _register_model_vtrack(
+        cfg = _build_model_vtrack_cfg(
             pm,
             vname,
             runner=runner,
             head=h,
             input_type="seq",
-            window=2114,
+            window=runner.in_window_bp,
             reduce=h_reduce,
             reduce_scope=reduce_scope,
             rc_average=rc_average,
             batch_size=batch_size,
             tiled=h_tiled,
             tile_size=tile_size,
-            tile_flank=1057,
+            tile_flank=runner.tile_flank,
             stitch_stride=stitch_stride,
             stitch_blend=stitch_blend,
             sshift=sshift,
             eshift=eshift,
             variant_reach=variant_reach,
         )
-        created.append(vname)
-    return runner, created
+        entries.append((vname, cfg))
+
+    _commit_model_vtracks(pm, entries)
+    return runner, [vname for vname, _ in entries]
 
 
 def gvtrack_create_cherimoya(
@@ -1334,10 +1760,10 @@ def gvtrack_create_cherimoya(
     model_or_path: Any,
     *,
     heads: Sequence[str] = ("count", "profile_counts"),
-    in_window: int = 2114,
-    out_window: int = 1000,
-    track_idx: int = 0,
-    group_idx: int | None = None,
+    in_window: int = _UNSET,
+    out_window: int = _UNSET,
+    track_idx: int = _UNSET,
+    group_idx: int | None = _UNSET,
     reduce: str | dict[str, str] = "sum",
     reduce_scope: str = "interval",
     rc_average: bool = False,
@@ -1350,50 +1776,85 @@ def gvtrack_create_cherimoya(
     sshift: int = 0,
     eshift: int = 0,
     variant_reach: int | tuple[int, int] | None = None,
+    allow_unsafe_pickle: bool = False,
 ) -> tuple[CherimoyaRunner, list[str]]:
     """Register Cherimoya 1D model virtual tracks sharing one GPU pass."""
     import pymisha as pm
 
-    runner = (
-        model_or_path
-        if isinstance(model_or_path, CherimoyaRunner)
-        else CherimoyaRunner(
+    tiled_ok = _validate_tiled_opt(tiled)
+    if tiled_ok is True:
+        raise ValueError(
+            "CherimoyaRunner does not support contiguous tiled=True (CheriBlock LayerNorm is "
+            "window-length-dependent); use tiled='stitch' for fast dense scans or tiled=False/'auto'."
+        )
+
+    if isinstance(model_or_path, CherimoyaRunner):
+        base_runner = model_or_path
+        if in_window is not _UNSET and _require_pos_int(in_window, "in_window") != base_runner.in_window:
+            raise ValueError(
+                f"in_window={in_window} conflicts with reused CherimoyaRunner.in_window={base_runner.in_window}"
+            )
+        if out_window is not _UNSET and _require_pos_int(out_window, "out_window") != base_runner.out_window:
+            raise ValueError(
+                f"out_window={out_window} conflicts with reused CherimoyaRunner.out_window={base_runner.out_window}"
+            )
+        if track_idx is _UNSET and group_idx is _UNSET:
+            runner = base_runner
+        else:
+            req_t = base_runner.track_idx if track_idx is _UNSET else _require_nonneg_int(track_idx, "track_idx")
+            req_g = None if group_idx is _UNSET else (
+                None if group_idx is None else _require_nonneg_int(group_idx, "group_idx")
+            )
+            resolved_g, _, _ = _resolve_cherimoya_group_span(base_runner.model, req_t, req_g)
+            if req_t == base_runner.track_idx and resolved_g == base_runner.group_idx:
+                runner = base_runner
+            else:
+                runner = base_runner._with_channel(req_t, req_g)
+    else:
+        runner = CherimoyaRunner(
             model_or_path,
-            in_window=in_window,
-            out_window=out_window,
-            track_idx=track_idx,
-            group_idx=group_idx,
+            in_window=2114 if in_window is _UNSET else _require_pos_int(in_window, "in_window"),
+            out_window=1000 if out_window is _UNSET else _require_pos_int(out_window, "out_window"),
+            track_idx=0 if track_idx is _UNSET else _require_nonneg_int(track_idx, "track_idx"),
+            group_idx=None if group_idx is _UNSET else group_idx,
             device=device,
             amp_dtype=amp_dtype,
+            allow_unsafe_pickle=allow_unsafe_pickle,
         )
-    )
+
     single_str = isinstance(heads, str)
     head_list = [heads] if single_str else list(heads)
-    created: list[str] = []
+    if not head_list:
+        raise ValueError("heads must be non-empty")
+    for h in head_list:
+        _validate_cherimoya_head(h)
 
+    entries: list[tuple[str, dict[str, Any]]] = []
     for h in head_list:
         vname = prefix if single_str else f"{prefix}_{h}"
         if isinstance(reduce, dict):
             h_reduce = reduce.get(h, "center" if h == "count" else "sum")
         else:
             h_reduce = "center" if h == "count" else reduce
-        _register_model_vtrack(
+        cfg = _build_model_vtrack_cfg(
             pm,
             vname,
             runner=runner,
             head=h,
             input_type="seq",
-            window=in_window,
+            window=runner.in_window_bp,
             reduce=h_reduce,
             reduce_scope=reduce_scope,
             rc_average=rc_average,
             batch_size=batch_size,
-            tiled=tiled if tiled in ("stitch", False) else "auto",
+            tiled=tiled_ok,
             stitch_stride=stitch_stride,
             stitch_blend=stitch_blend,
             sshift=sshift,
             eshift=eshift,
             variant_reach=variant_reach,
         )
-        created.append(vname)
-    return runner, created
+        entries.append((vname, cfg))
+
+    _commit_model_vtracks(pm, entries)
+    return runner, [vname for vname, _ in entries]

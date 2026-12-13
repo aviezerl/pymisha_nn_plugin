@@ -531,7 +531,15 @@ def test_cuthead_multicond_and_cherimoya(mm10_session, klf5_test_peaks, device):
         df_nuc = pm.gextract(v_nuc, intervals=sub_iv, iterator=sub_iv, colnames=["Pm", "Pn", "P"], progress=False)
         assert len(df_nuc) == 32 and r_nuc.n_forward_passes == 1
         assert float(df_nuc["Pn"].max()) > 0.0
-        print(f"[V4.2 NUC OK] KLF5FULL_v4_2_nuc (nuc=True) max P_nuc={df_nuc['Pn'].max():.4f}")
+        # Regression (#8): P_nuc queried ALONE with tiled=True must succeed cleanly
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        _, v_pnuc_t = pmnn.gvtrack_create_cuthead(
+            "v42_pnuc_only", r_nuc.model, heads="P_nuc", device=device, tiled=True,
+        )
+        df_pnuc_t = pm.gextract(v_pnuc_t, intervals=sub_iv.iloc[:2], iterator=sub_iv.iloc[:2], colnames=["Pn"], progress=False)
+        assert len(df_pnuc_t) == 2 and np.all(np.isfinite(df_pnuc_t["Pn"].to_numpy()))
+        print(f"[V4.2 NUC OK] KLF5FULL_v4_2_nuc (nuc=True) max P_nuc={df_nuc['Pn'].max():.4f} (+ P_nuc-alone tiled=True OK)")
 
     # 3. Cherimoya 0.3.1 checkpoint (KLF5FULL_pooled.torch) + live correlation with observed ChEC
     if os.path.exists(KLF5_CHERI_CKPT):

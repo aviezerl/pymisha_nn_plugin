@@ -186,7 +186,7 @@ active_generators = pm.gscreen(f"klf5_G > {q99:g} & klf5_O > 0.3", intervals=loc
 
 ### Recipe 2: `Cherimoya` Checkpoints (`gvtrack_create_cherimoya`)
 
-Works with both `cherimoya 0.3.1` and `0.2.0` `.torch` files (`compile=False` automatically so Triton/cudagraphs don't conflict):
+Works with `cherimoya 0.3.1` `.torch` files via safe `weights_only=True` loading (`compile=False` automatically so Triton/cudagraphs don't conflict); for trusted legacy `0.2.0` full-module pickled `.torch` files, pass `allow_unsafe_pickle=True`:
 
 ```python
 cheri_ckpt = "/home/labs/barkailab/vovam/KLF_paper_analysis/cherimoya_trial/cheri031/pooled/KLF5FULL_pooled/KLF5FULL_pooled.torch"

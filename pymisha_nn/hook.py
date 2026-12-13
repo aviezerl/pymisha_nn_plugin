@@ -6,30 +6,41 @@ wraps three minimal extension points in pymisha:
 
 1. ``_compute_vtrack_values`` across ``vtracks``, ``extract``, ``summary``,
    and ``variants`` — routes ``kind == "model"`` vtracks to ``pymisha_nn``.
-2. ``variants._gvariants_reach`` + ``variants.gextract_variants`` — supplies
-   sequence reach and forces exact window mode with uniform batch bucketing
-   for both ``ref`` and ``alt`` evaluations.
-3. Top-level query entry points (``gextract``, ``gscreen``, ``gsummary``,
-   ``gquantiles``, ``gdist``, ``gcor``, ``gintervals_summary``,
-   ``gintervals_quantiles``, ``gbins_summary``) — scopes:
+2. ``variants._gvariants_reach``, ``variants._gvariants_bin_positions``, and
+   ``variants._gextract_variants_impl`` (resolved at call time by BOTH
+   ``pm.gextract_variants`` and an earlier ``from pymisha import gextract_variants``)
+   — supplies sequence reach, filters default reach candidates to exact per-row
+   model input windows before scoring, and forces exact window mode with uniform
+   batch bucketing for both ``ref`` and ``alt`` evaluations.
+3. Top-level query entry points (``gextract``, ``gextract_matrix``,
+   ``gextract_windows``, ``gscreen``, ``gsummary``, ``gquantiles``, ``gdist``,
+   ``gcor``, ``gintervals_summary``, ``gintervals_quantiles``, ``gbins_summary``)
+   — scopes:
      - which sibling model vtracks are active (never computing unused heads),
      - automatic cache cleanup when the query exits (no lingering multi-GB arrays),
-     - temporary ``CONFIG["multitasking"] = False`` ONLY while a CUDA model
-       vtrack is active in the query (protecting mixed physical+model queries
-       from C++ fork() after CUDA init, and restoring the user's setting on exit).
+     - ref-counted, lock-protected ``CONFIG["multitasking"] = False`` ONLY while
+       a CUDA model vtrack is active in the query (protecting mixed physical+model
+       queries from C++ fork() after CUDA init, and restoring the user's setting
+       when the last active CUDA query exits).
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import sys
+import threading
 from typing import Any, Callable
 
 import numpy as np
 
-from .engine import compute_model_vtrack, get_model_variant_reach, query_scope
+from .engine import _current_ctx, compute_model_vtrack, get_model_variant_reach, query_scope
 
 _INSTALLED_ATTR = "_pymisha_nn_installed"
+
+_MT_LOCK = threading.Lock()
+_MT_ACTIVE_CUDA = 0
+_MT_SAVED: bool | None = None
 
 
 def _find_referenced_model_vtracks(expr_objs: list[Any]) -> set[str]:
@@ -51,6 +62,8 @@ def _find_referenced_model_vtracks(expr_objs: list[Any]) -> set[str]:
             continue
         if isinstance(obj, str):
             strs = [obj]
+        elif isinstance(obj, dict):
+            strs = [s for s in obj.values() if isinstance(s, str)]
         elif isinstance(obj, (list, tuple)):
             strs = [s for s in obj if isinstance(s, str)]
         else:
@@ -81,6 +94,25 @@ def _uses_cuda_model(vtrack_names: set[str]) -> bool:
     return False
 
 
+def _enter_cuda_multitasking_guard(pm: Any) -> None:
+    global _MT_ACTIVE_CUDA, _MT_SAVED
+    with _MT_LOCK:
+        if _MT_ACTIVE_CUDA == 0:
+            _MT_SAVED = bool(pm.CONFIG.get("multitasking", True))
+            if _MT_SAVED:
+                pm.CONFIG["multitasking"] = False
+        _MT_ACTIVE_CUDA += 1
+
+
+def _exit_cuda_multitasking_guard(pm: Any) -> None:
+    global _MT_ACTIVE_CUDA, _MT_SAVED
+    with _MT_LOCK:
+        _MT_ACTIVE_CUDA = max(0, _MT_ACTIVE_CUDA - 1)
+        if _MT_ACTIVE_CUDA == 0 and _MT_SAVED is not None:
+            pm.CONFIG["multitasking"] = _MT_SAVED
+            _MT_SAVED = None
+
+
 def _wrap_query_fn(
     pm: Any,
     orig_fn: Callable[..., Any],
@@ -88,6 +120,7 @@ def _wrap_query_fn(
     *,
     force_window: bool = False,
     uniform_bucket: bool = False,
+    track_variant_expr: bool = False,
 ) -> Callable[..., Any]:
     @functools.wraps(orig_fn)
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -96,24 +129,27 @@ def _wrap_query_fn(
         if not active:
             return orig_fn(*args, **kwargs)
 
-        # Temporarily disable multitasking ONLY while a CUDA model vtrack is
-        # active so mixed physical+model queries never fork() after CUDA init,
-        # then restore the caller's original CONFIG["multitasking"].
-        disable_mt = _uses_cuda_model(active) and bool(pm.CONFIG.get("multitasking", False))
-        prev_mt = pm.CONFIG.get("multitasking", True)
-        if disable_mt:
-            pm.CONFIG["multitasking"] = False
+        variant_expr: str | None = None
+        if track_variant_expr:
+            raw_expr = args[0] if args else kwargs.get("expr")
+            if isinstance(raw_expr, str):
+                variant_expr = raw_expr
+
+        use_cuda = _uses_cuda_model(active)
+        if use_cuda:
+            _enter_cuda_multitasking_guard(pm)
         try:
             with query_scope(
                 active_vtracks=active,
                 force_window=force_window,
                 uniform_bucket=uniform_bucket,
+                variant_expr=variant_expr,
                 clear_cache_on_exit=True,
             ):
                 return orig_fn(*args, **kwargs)
         finally:
-            if disable_mt:
-                pm.CONFIG["multitasking"] = prev_mt
+            if use_cuda:
+                _exit_cuda_multitasking_guard(pm)
 
     return _wrapped
 
@@ -137,6 +173,14 @@ def _gbins_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
     if "expr" in kwargs:
         out.append(kwargs["expr"])
     return out
+
+
+def _windows_tracks_arg(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    if len(args) > 1:
+        return [args[1]]
+    if "tracks" in kwargs:
+        return [kwargs["tracks"]]
+    return []
 
 
 def _patched_caller_namespace(depth: int = 1) -> dict[str, Any]:
@@ -174,6 +218,12 @@ def install(pm: Any) -> Any:
 
     from pymisha import _shared, expr as pm_expr, extract, summary, vtracks
 
+    if not hasattr(vtracks, "_compute_vtrack_values") or not hasattr(_shared, "_VTRACKS"):
+        raise RuntimeError(
+            "Incompatible pymisha version: missing required vtracks._compute_vtrack_values "
+            "or _shared._VTRACKS hook points."
+        )
+
     # Keep user Python variable resolution identical before and after install()
     # across all pymisha verbs (including queries with no model vtracks).
     if hasattr(pm_expr, "_caller_namespace"):
@@ -187,7 +237,12 @@ def install(pm: Any) -> Any:
             if hasattr(pm_windows, "_caller_namespace"):
                 pm_windows._caller_namespace = _patched_caller_namespace
         except ImportError:
-            pass
+            pm_windows = None
+    else:
+        try:
+            from pymisha import windows as pm_windows
+        except ImportError:
+            pm_windows = None
 
     orig_compute = vtracks._compute_vtrack_values
 
@@ -220,6 +275,12 @@ def install(pm: Any) -> Any:
             setattr(extract, name, wrapped)
             if hasattr(pm, name):
                 setattr(pm, name, wrapped)
+
+    if pm_windows is not None and hasattr(pm_windows, "gextract_windows"):
+        wrapped_gw = _wrap_query_fn(pm, pm_windows.gextract_windows, _windows_tracks_arg)
+        pm_windows.gextract_windows = wrapped_gw
+        if hasattr(pm, "gextract_windows"):
+            pm.gextract_windows = wrapped_gw
 
     summary_verbs = [
         ("gsummary", _first_arg_or_expr),
@@ -290,16 +351,103 @@ def install(pm: Any) -> Any:
 
         pm_variants._gvariants_reach = _patched_gvariants_reach
 
-        # Wrap gextract_variants: force exact window mode AND uniform batch
-        # bucketing so ref and alt never disagree under stitched vtracks or
-        # 32-vs-128 batch padding buckets.
-        if hasattr(pm_variants, "gextract_variants"):
+        # Filter default-reach candidate (bin, pos) pairs down to each row's exact
+        # model input span [mid - W//2, mid - W//2 + W) before saturation/scoring,
+        # taking the union with any explicit variant_reach or non-model sequence vtracks.
+        if hasattr(pm_variants, "_gvariants_bin_positions"):
+            orig_bin_positions = pm_variants._gvariants_bin_positions
+
+            def _patched_gvariants_bin_positions(
+                bins: Any,
+                reach: np.ndarray,
+                with_ref: bool = True,
+            ) -> Any:
+                p = orig_bin_positions(bins, reach, with_ref=with_ref)
+                if p is None or len(p) == 0:
+                    return p
+                ctx = _current_ctx()
+                expr = ctx.variant_expr
+                if not expr:
+                    return p
+                used_vts = pm_variants._expr_vtracks(expr)
+                model_seq_vts = [
+                    vt
+                    for vt in used_vts
+                    if (_shared._VTRACKS.get(vt) or {}).get("kind") == "model"
+                    and (_shared._VTRACKS.get(vt) or {}).get("input_type", "seq") == "seq"
+                ]
+                if not model_seq_vts:
+                    return p
+                # Preserve explicit variant_reach semantics untouched when every
+                # model sequence vtrack specifies variant_reach explicitly.
+                if not any(_shared._VTRACKS[vt].get("variant_reach") is None for vt in model_seq_vts):
+                    return p
+
+                pb = p["bin"].to_numpy(dtype=np.int64)
+                ppos = p["pos"].to_numpy(dtype=np.int64)
+                b_starts = bins["start"].to_numpy(dtype=np.int64)
+                b_ends = bins["end"].to_numpy(dtype=np.int64)
+                keep = np.zeros(len(p), dtype=bool)
+
+                for vt in model_seq_vts:
+                    cfg = _shared._VTRACKS[vt]
+                    sshift = int(cfg.get("sshift", 0))
+                    eshift = int(cfg.get("eshift", 0))
+                    s_eff = b_starts + sshift
+                    e_eff = b_ends + eshift
+                    valid_bin = e_eff > s_eff
+                    if cfg.get("variant_reach") is None:
+                        mid = (s_eff + e_eff) // 2
+                        w = int(cfg["window"])
+                        win_lo = mid - (w // 2)
+                        win_hi = win_lo + w
+                        keep |= valid_bin[pb] & (ppos >= win_lo[pb]) & (ppos < win_hi[pb])
+                    else:
+                        lo, hi = get_model_variant_reach(cfg)
+                        keep |= valid_bin[pb] & (ppos >= (b_starts[pb] + lo)) & (ppos < (b_ends[pb] + hi))
+
+                other_seq_vts = {
+                    vt
+                    for vt in used_vts
+                    if vt not in model_seq_vts
+                    and (_shared._VTRACKS.get(vt) or {}).get("kind") != "model"
+                    and (_shared._VTRACKS.get(vt) or {}).get("src") is None
+                }
+                if other_seq_vts:
+                    other_arr = pm._pymisha.pm_gvariants_reach(
+                        expr, extract._build_vtracks_dict(other_seq_vts)
+                    )
+                    if len(other_arr):
+                        for lo_o, hi_o in np.asarray(other_arr, dtype=np.int64).reshape(-1, 2):
+                            keep |= (ppos >= (b_starts[pb] + int(lo_o))) & (ppos < (b_ends[pb] + int(hi_o)))
+
+                return p.loc[keep].reset_index(drop=True)
+
+            pm_variants._gvariants_bin_positions = _patched_gvariants_bin_positions
+
+        # Wrap the internal _gextract_variants_impl when present (resolved dynamically
+        # by BOTH pm.gextract_variants AND an earlier `from pymisha import gextract_variants`)
+        # so import order can never bypass force_window / uniform_bucket / reach filtering!
+        if (
+            hasattr(pm_variants, "_gextract_variants_impl")
+            and "expr" in inspect.signature(pm_variants._gextract_variants_impl).parameters
+        ):
+            pm_variants._gextract_variants_impl = _wrap_query_fn(
+                pm,
+                pm_variants._gextract_variants_impl,
+                _first_arg_or_expr,
+                force_window=True,
+                uniform_bucket=True,
+                track_variant_expr=True,
+            )
+        elif hasattr(pm_variants, "gextract_variants"):
             wrapped_gv = _wrap_query_fn(
                 pm,
                 pm_variants.gextract_variants,
                 _first_arg_or_expr,
                 force_window=True,
                 uniform_bucket=True,
+                track_variant_expr=True,
             )
             pm_variants.gextract_variants = wrapped_gv
             if hasattr(pm, "gextract_variants"):

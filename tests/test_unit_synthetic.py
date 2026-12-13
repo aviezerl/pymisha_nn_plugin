@@ -907,3 +907,985 @@ def test_gtrack_create_from_model_multihead(device: str):
         assert pm.gtrack_exists("pred.sp")
         sp_cmp = pm.gextract(["pred.sp", "m_h0"], intervals=sp_iv, iterator=sp_iv, colnames=["t", "v"], progress=False)
         np.testing.assert_allclose(sp_cmp["t"].to_numpy(), sp_cmp["v"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+
+
+# ---------------------------------------------------------------------------
+# Code-review regression tests & invariance test matrix (#1–#16 + improvements)
+# ---------------------------------------------------------------------------
+
+
+def test_materialize_safety_rollback_and_cross_db(device: str):
+    """Regressions #2, #11, and row-budgeted dense Parquet sharding + provenance."""
+    from unittest.mock import patch
+
+    src_db = pm.gdb_info()["path"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        genome_db = os.path.join(tmpdir, "genome")
+        project_db = os.path.join(tmpdir, "project")
+        shutil.copytree(src_db, genome_db)
+        pm.gsetroot(genome_db)
+        pmnn.invalidate_chrom_size_cache()
+        pm.gvtrack_clear()
+
+        chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+        iv = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [10_040]})
+        scope_10k = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [20_000]})
+
+        def const_pair(x: torch.Tensor) -> dict[str, torch.Tensor]:
+            b, _, l = x.shape
+            return {
+                "a": torch.full((b, l), 7.0, device=x.device),
+                "b": torch.full((b, l), 11.0, device=x.device),
+            }
+
+        r = pmnn.gvtrack_create_model("mat_a", const_pair, window=40, head="a", device=device, tiled=False)
+        pmnn.gvtrack_create_model("mat_b", r, window=40, head="b", device=device, tiled=False)
+
+        # 1. Sparse overwrite failure on 2nd head must leave BOTH original tracks + attrs intact!
+        pmnn.gtrack_create_from_model(
+            {"sp_a": "mat_a", "sp_b": "mat_b"},
+            intervals=iv,
+            sparse=True,
+            overwrite=True,
+            attrs={"tag": "orig_v1"},
+        )
+        orig_create_sparse = pm.gtrack_create_sparse
+        calls = {"n": 0}
+
+        def _fail_second_sparse(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("simulated sparse write failure on 2nd head")
+            return orig_create_sparse(*args, **kwargs)
+
+        with patch.object(pm, "gtrack_create_sparse", side_effect=_fail_second_sparse):
+            raised = False
+            try:
+                pmnn.gtrack_create_from_model(
+                    {"sp_a": "mat_b", "sp_b": "mat_a"},
+                    intervals=iv,
+                    sparse=True,
+                    overwrite=True,
+                    attrs={"tag": "new_v2"},
+                )
+            except OSError:
+                raised = True
+            assert raised
+
+        assert pm.gtrack_exists("sp_a") and pm.gtrack_exists("sp_b")
+        assert pm.gtrack_attr_get("sp_a", "tag") == "orig_v1"
+        assert pm.gtrack_attr_get("sp_b", "tag") == "orig_v1"
+        chk = pm.gextract(["sp_a", "sp_b"], intervals=iv, iterator=iv, colnames=["a", "b"], progress=False)
+        np.testing.assert_allclose(chk["a"].to_numpy(), [7.0])
+        np.testing.assert_allclose(chk["b"].to_numpy(), [11.0])
+        assert not any(t.startswith("pmnn_") for t in (pm.gtrack_ls() or []))
+
+        # 2. Fallback dense writer failure must also preserve original track intact!
+        pmnn.gtrack_create_from_model(
+            {"dn_a": "mat_a"},
+            intervals=iv,
+            binsize=20,
+            sparse=False,
+            overwrite=True,
+            attrs={"tag": "dense_orig"},
+        )
+        with (
+            patch("pymisha_nn.materialize._has_parquet_streaming", return_value=False),
+            patch.object(pm, "gtrack_create_dense", side_effect=OSError("simulated dense write error")),
+        ):
+            raised_dn = False
+            try:
+                pmnn.gtrack_create_from_model(
+                    {"dn_a": "mat_b"},
+                    intervals=iv,
+                    binsize=20,
+                    sparse=False,
+                    overwrite=True,
+                    attrs={"tag": "dense_new"},
+                )
+            except OSError:
+                raised_dn = True
+            assert raised_dn
+        assert pm.gtrack_exists("dn_a")
+        assert pm.gtrack_attr_get("dn_a", "tag") == "dense_orig"
+        chk_dn = pm.gextract("dn_a", intervals=iv, iterator=20, colnames=["a"], progress=False)
+        np.testing.assert_allclose(chk_dn["a"].to_numpy(), [7.0, 7.0])
+
+        # 3. overwrite=False must re-check at publication time if destination appeared during inference!
+        orig_gextract = pm.gextract
+
+        def _gextract_with_concurrent_creator(*args, **kwargs):
+            out = orig_gextract(*args, **kwargs)
+            if not pm.gtrack_exists("race_dst"):
+                pm.gtrack_create_sparse("race_dst", "concurrent", iv, values=[99.0])
+            return out
+
+        with patch.object(pm, "gextract", side_effect=_gextract_with_concurrent_creator):
+            raised_race = False
+            try:
+                pmnn.gtrack_create_from_model(
+                    "race_dst",
+                    "mat_a",
+                    intervals=iv,
+                    binsize=20,
+                    sparse=True,
+                    overwrite=False,
+                )
+            except (FileExistsError, ValueError):
+                raised_race = True
+            assert raised_race, "overwrite=False must refuse a destination created during inference"
+        race_val = pm.gextract("race_dst", intervals=iv, iterator=iv, colnames=["v"], progress=False)
+        np.testing.assert_allclose(race_val["v"].to_numpy(), [99.0])
+        assert not any(t.startswith("pmnn_") for t in (pm.gtrack_ls() or []))
+
+        # 4. Row-budgeted dense Parquet chunking: force many small bin-aligned shards
+        pmnn.gtrack_create_from_model(
+            {"chunked.a": "mat_a", "chunked.b": "mat_b"},
+            intervals=scope_10k,
+            binsize=20,
+            overwrite=True,
+            max_rows_per_shard=80,  # 500 bins × 2 heads -> >12 bin-aligned shards
+        )
+        assert pm.gtrack_attr_get("chunked.a", "pymisha_nn.head") == "a"
+        assert pm.gtrack_attr_get("chunked.b", "pymisha_nn.head") == "b"
+        ch_cmp = pm.gextract(
+            ["chunked.a", "chunked.b"], intervals=scope_10k, iterator=20, colnames=["a", "b"], progress=False
+        )
+        assert len(ch_cmp) == 500
+        np.testing.assert_allclose(ch_cmp["a"].to_numpy(), 7.0)
+        np.testing.assert_allclose(ch_cmp["b"].to_numpy(), 11.0)
+
+        # 5. Cross-database overwrite (#11): genome DB + userpath=project must NOT delete
+        #    or move a genome-owned track into project on either dense or sparse overwrite!
+        if hasattr(pm, "gdb_create_linked") and hasattr(pm, "gtrack_dataset"):
+            pm.gtrack_create_sparse("revPersist", "genome original", iv, values=[7.0])
+            pm.gdb_create_linked(project_db, genome_db)
+            pm.gdb_init(genome_db, userpath=project_db)
+            pm.CONFIG["multitasking"] = False
+            pmnn.invalidate_chrom_size_cache()
+            pmnn.gvtrack_create_model("mat_proj", const_pair, window=40, head="b", device=device, tiled=False)
+
+            for is_sparse in (False, True):
+                raised_xdb = False
+                try:
+                    pmnn.gtrack_create_from_model(
+                        "revPersist",
+                        "mat_proj",
+                        intervals=iv,
+                        binsize=20,
+                        sparse=is_sparse,
+                        overwrite=True,
+                    )
+                except ValueError as exc:
+                    raised_xdb = "database" in str(exc).lower()
+                assert raised_xdb, f"Cross-DB overwrite (sparse={is_sparse}) must be refused!"
+
+            # Reopen genome DB independently and verify revPersist is untouched!
+            pm.gdb_init(genome_db)
+            assert pm.gtrack_exists("revPersist"), "Original track disappeared from genome DB!"
+            pers = pm.gextract("revPersist", intervals=iv, iterator=iv, colnames=["v"], progress=False)
+            np.testing.assert_allclose(pers["v"].to_numpy(), [7.0])
+
+            # Reopen project DB independently and verify revPersist was NOT moved there!
+            pm.gdb_init(project_db)
+            assert not pm.gtrack_exists("revPersist")
+
+
+def test_column_independence_and_invariance_matrix(device: str):
+    """Regression #3: adding another column (different reduce_scope or batch_size)
+    must NEVER change another column's numeric result, while compatible siblings
+    still share one forward pass."""
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0], "start": [102], "end": [103]})
+
+    def ramp(x: torch.Tensor) -> torch.Tensor:
+        return torch.arange(x.shape[-1], device=x.device, dtype=x.dtype).expand(len(x), -1)
+
+    opts = dict(window=100, tiled="stitch", stitch_stride=20, stitch_blend="crop", device=device)
+    r = pmnn.gvtrack_create_model("ci_stitch", ramp, **opts)
+    pmnn.gvtrack_create_model("ci_whole", r, reduce_scope="output_window", **opts)
+
+    v_stitch_alone = float(pm.gextract("ci_stitch", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
+    v_whole_alone = float(pm.gextract("ci_whole", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
+    joint = pm.gextract(["ci_stitch", "ci_whole"], intervals=iv, iterator=iv, colnames=["s", "w"], progress=False)
+    np.testing.assert_allclose(joint["s"].iloc[0], v_stitch_alone)
+    np.testing.assert_allclose(joint["w"].iloc[0], v_whole_alone)
+    # Specifically: stitch crop at 102 is 42.0, whole-window mean is 49.5
+    np.testing.assert_allclose(v_stitch_alone, 42.0)
+    np.testing.assert_allclose(v_whole_alone, 49.5)
+
+    # Compatible window-mode siblings (interval vs output_window, both tiled=False) MUST still share 1 pass
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    r_win = pmnn.gvtrack_create_model("w_iv", ramp, window=100, tiled=False, device=device)
+    pmnn.gvtrack_create_model("w_ow", r_win, window=100, tiled=False, reduce_scope="output_window")
+    r_win.reset_stats()
+    jwin = pm.gextract(["w_iv", "w_ow"], intervals=iv, iterator=iv, colnames=["a", "b"], progress=False)
+    assert r_win.n_forward_passes == 1
+    np.testing.assert_allclose(jwin["a"].iloc[0], 50.0)
+    np.testing.assert_allclose(jwin["b"].iloc[0], 49.5)
+
+    # Sibling with smaller batch_size must NOT have its batch_size ignored!
+    class BatchSpyRunner(pmnn.GenericPyTorchRunner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.batch_sizes: list[int] = []
+
+        def predict_windows(self, x_np, heads, *, rc_average=False):
+            self.batch_sizes.append(len(x_np))
+            return super().predict_windows(x_np, heads, rc_average=rc_average)
+
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    spy = BatchSpyRunner(ramp, in_window=100, out_window=100, device=device)
+    pmnn.gvtrack_create_model("bs_big", spy, window=100, tiled=False, batch_size=8)
+    pmnn.gvtrack_create_model("bs_small", spy, window=100, tiled=False, batch_size=2)
+    iv6 = pd.DataFrame({
+        "chrom": [chrom0] * 6,
+        "start": [1000 + 10 * i for i in range(6)],
+        "end": [1005 + 10 * i for i in range(6)],
+    })
+    _ = pm.gextract(["bs_big", "bs_small"], intervals=iv6, iterator=iv6, progress=False)
+    assert 6 in spy.batch_sizes and spy.batch_sizes.count(2) == 3
+
+    # Track-input siblings with fill_nan=nan must still share 1 forward pass (NaN group-key equality)
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    tr_r = pmnn.gvtrack_create_model(
+        "nan_h0",
+        lambda x: {"h0": torch.zeros_like(x[:, 0, :]), "h1": torch.ones_like(x[:, 0, :])},
+        input_type="tracks",
+        tracks=["sparse_track"],
+        track_binsize=20,
+        window=200,
+        head="h0",
+        fill_nan=float("nan"),
+        device=device,
+        tiled=False,
+    )
+    pmnn.gvtrack_create_model(
+        "nan_h1",
+        tr_r,
+        input_type="tracks",
+        tracks=["sparse_track"],
+        head="h1",
+        fill_nan=float("nan"),
+        tiled=False,
+    )
+    tr_r.reset_stats()
+    iv_t = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [10_020]})
+    res_t = pm.gextract(["nan_h0", "nan_h1"], intervals=iv_t, iterator=iv_t, colnames=["a", "b"], progress=False)
+    assert tr_r.n_forward_passes == 1
+    np.testing.assert_allclose(res_t["a"].iloc[0], 0.0)
+    np.testing.assert_allclose(res_t["b"].iloc[0], 1.0)
+
+
+def test_cherimoya_rc_strand_swap_and_safe_checkpoint(device: str):
+    """Regressions #4, #7 (Cherimoya reuse), #9 (weights_only), and #14 (reused selector)."""
+
+    class AsymStrandedCherimoya(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.signal_groups = [2, 1]
+
+        def forward(self, x: torch.Tensor):
+            b, _, l = x.shape
+            pos = torch.arange(l, device=x.device, dtype=torch.float32)  # 0..L-1
+            # Channel 0 (+): pos * 0.1
+            # Channel 1 (-): 2.0 + pos * 0.2
+            # Channel 2 (singleton): 5.0 + pos * 0.3
+            c0 = (pos * 0.1).expand(b, l)
+            c1 = (2.0 + pos * 0.2).expand(b, l)
+            c2 = (5.0 + pos * 0.3).expand(b, l)
+            prof = torch.stack([c0, c1, c2], dim=1)
+            cnts = torch.tensor([[3.0, 4.0]], device=x.device).expand(b, 2)
+            return prof, cnts
+
+    m = AsymStrandedCherimoya()
+    x_np = np.zeros((2, 4, 10), dtype=np.float32)
+
+    r0 = pmnn.CherimoyaRunner(m, in_window=10, out_window=10, track_idx=0, device=device)
+    r1 = pmnn.CherimoyaRunner(m, in_window=10, out_window=10, track_idx=1, device=device)
+    r2 = pmnn.CherimoyaRunner(m, in_window=10, out_window=10, track_idx=2, device=device)
+
+    # Exact manual RC reference: fwd channel i averaged with flipped RC partner channel
+    with torch.inference_mode():
+        p_all, c_all = m.to(device)(torch.from_numpy(x_np).to(device))
+        grp0_prob = torch.softmax(p_all[:, 0:2, :].reshape(2, 20), dim=-1).reshape(2, 2, 10).cpu().numpy()
+        grp1_prob = torch.softmax(p_all[:, 2, :], dim=-1).cpu().numpy()
+        p_np = p_all.cpu().numpy()
+        expm1_c = np.expm1(c_all.cpu().numpy())
+
+    out0 = r0.predict_windows(x_np, ["count", "profile", "profile_prob", "profile_counts"], rc_average=True)
+    out1 = r1.predict_windows(x_np, ["count", "profile", "profile_prob", "profile_counts"], rc_average=True)
+    out2 = r2.predict_windows(x_np, ["count", "profile", "profile_prob", "profile_counts"], rc_average=True)
+
+    # Group 0 (+, -): track 0 pairs with reversed track 1; track 1 pairs with reversed track 0
+    np.testing.assert_allclose(out0["profile"], 0.5 * (p_np[:, 0, :] + p_np[:, 1, ::-1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out1["profile"], 0.5 * (p_np[:, 1, :] + p_np[:, 0, ::-1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out0["profile_prob"], 0.5 * (grp0_prob[:, 0, :] + grp0_prob[:, 1, ::-1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out1["profile_prob"], 0.5 * (grp0_prob[:, 1, :] + grp0_prob[:, 0, ::-1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        out0["profile_counts"],
+        0.5 * (grp0_prob[:, 0, :] + grp0_prob[:, 1, ::-1]) * expm1_c[:, 0:1],
+        rtol=1e-5,
+        atol=1e-4,
+    )
+    # Singleton group 1: track 2 pairs with reversed track 2
+    np.testing.assert_allclose(out2["profile"], 0.5 * (p_np[:, 2, :] + p_np[:, 2, ::-1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out2["profile_prob"], 0.5 * (grp1_prob + grp1_prob[:, ::-1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(out2["count"], [4.0, 4.0])
+
+    # Explicit inconsistent group_idx MUST be rejected (#4 secondary)
+    for bad_t, bad_g in ((0, 1), (1, 1), (2, 0)):
+        raised = False
+        try:
+            pmnn.CherimoyaRunner(m, in_window=10, out_window=10, track_idx=bad_t, group_idx=bad_g, device=device)
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for inconsistent track_idx={bad_t}, group_idx={bad_g}"
+
+    # Reusing a CherimoyaRunner preserves geometry (#7) and respects explicit track_idx (#14)!
+    from pymisha import _shared
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0], "start": [100], "end": [101]})
+
+    class ConstPair(nn.Module):
+        signal_groups = [2]
+
+        def forward(self, x):
+            return (
+                torch.stack([torch.ones_like(x[:, 0, :]), 3.0 * torch.ones_like(x[:, 0, :])], dim=1),
+                torch.ones_like(x[:, 0, :1]),
+            )
+
+    run0 = pmnn.CherimoyaRunner(ConstPair(), in_window=10, out_window=10, track_idx=0, device=device)
+    r_same, _ = pmnn.gvtrack_create_cherimoya("ch_same", run0, heads="profile", reduce="mean", tiled=False)
+    assert r_same is run0
+    assert _shared._VTRACKS["ch_same"]["window"] == 10
+
+    r_other, _ = pmnn.gvtrack_create_cherimoya(
+        "ch_other", run0, track_idx=1, heads="profile", reduce="mean", tiled=False
+    )
+    assert r_other.model is run0.model and r_other.track_idx == 1
+    assert _shared._VTRACKS["ch_other"]["window"] == 10
+    val_other = float(pm.gextract("ch_other", intervals=iv, iterator=1, progress=False).iloc[0, 3])
+    np.testing.assert_allclose(val_other, 3.0)
+
+    # Reusing nondefault runner (track_idx=1) WITHOUT track_idx inherits track_idx=1!
+    r_inh, _ = pmnn.gvtrack_create_cherimoya("ch_inh", r_other, heads="profile", reduce="mean", tiled=False)
+    assert r_inh is r_other
+    val_inh = float(pm.gextract("ch_inh", intervals=iv, iterator=1, progress=False).iloc[0, 3])
+    np.testing.assert_allclose(val_inh, 3.0)
+
+    # Conflicting in_window on reused runner MUST raise ValueError
+    raised_w = False
+    try:
+        pmnn.gvtrack_create_cherimoya("ch_badw", run0, in_window=20, heads="profile")
+    except ValueError:
+        raised_w = True
+    assert raised_w
+
+    # Safe checkpoint loading (#9): refuse unrecognized safe files and legacy pickle unless opted in
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bad_path = os.path.join(tmpdir, "bad.torch")
+        torch.save({"foo": torch.zeros(2)}, bad_path)
+        raised_bad = False
+        try:
+            pmnn.CherimoyaRunner(bad_path, device=device)
+        except ValueError:
+            raised_bad = True
+        assert raised_bad
+
+        legacy_path = os.path.join(tmpdir, "legacy.torch")
+        torch.save(nn.Conv1d(4, 1, kernel_size=1), legacy_path)
+        raised_leg = False
+        try:
+            pmnn.CherimoyaRunner(legacy_path, device=device)
+        except ValueError as exc:
+            raised_leg = "allow_unsafe_pickle" in str(exc)
+        assert raised_leg, "Legacy pickled nn.Module must be refused unless allow_unsafe_pickle=True"
+
+        r_leg = pmnn.CherimoyaRunner(legacy_path, device=device, allow_unsafe_pickle=True)
+        assert isinstance(r_leg.model, nn.Conv1d)
+
+
+def test_reduction_edge_cases(device: str):
+    """Regression #5: callable reducer on 1-bin slices, cumsum NaN/Inf isolation, and lse infinities."""
+    from pymisha_nn import engine as eng
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+
+    def ramp(x: torch.Tensor) -> torch.Tensor:
+        return torch.arange(x.shape[-1], device=x.device, dtype=x.dtype).expand(len(x), -1)
+
+    # 1. Callable reducer MUST run on 1-bin slices (alone and mixed with wider intervals)
+    for mode_kw in (
+        dict(tiled=False),
+        dict(tiled="stitch", stitch_stride=20, stitch_blend="crop"),
+    ):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        pmnn.gvtrack_create_model(
+            "red_cb", ramp, window=100, reduce=lambda a: float(a.mean()) + 10.0, device=device, **mode_kw
+        )
+        pmnn.gvtrack_create_model("red_base", ramp, window=100, reduce="mean", device=device, **mode_kw)
+
+        iv1 = pd.DataFrame({"chrom": [chrom0], "start": [102], "end": [103]})
+        df1 = pm.gextract(["red_base", "red_cb"], intervals=iv1, iterator=iv1, colnames=["b", "c"], progress=False)
+        np.testing.assert_allclose(df1["c"].to_numpy(), df1["b"].to_numpy() + 10.0)
+
+        iv_mix = pd.DataFrame({"chrom": [chrom0, chrom0], "start": [102, 200], "end": [103, 210]})
+        dfm = pm.gextract(["red_base", "red_cb"], intervals=iv_mix, iterator=iv_mix, colnames=["b", "c"], progress=False)
+        np.testing.assert_allclose(dfm["c"].to_numpy(), dfm["b"].to_numpy() + 10.0)
+
+    # 2. NaN and Inf inside a tile MUST NOT poison disjoint intervals
+    tile = np.array([np.nan, 0.0, 1.0, 2.0, np.inf, 4.0, 5.0], dtype=np.float64)
+    s_vals = eng._reduce_tile_intervals(
+        tile, 0, np.array([0, 2, 4, 5]), np.array([2, 4, 6, 7]), out_bin_size=1, reduce="sum"
+    )
+    m_vals = eng._reduce_tile_intervals(
+        tile, 0, np.array([0, 2, 4, 5]), np.array([2, 4, 6, 7]), out_bin_size=1, reduce="mean"
+    )
+    assert np.isnan(s_vals[0]) and np.isnan(m_vals[0])
+    np.testing.assert_allclose(s_vals[1], 3.0)
+    np.testing.assert_allclose(m_vals[1], 1.5)
+    assert np.isposinf(s_vals[2]) and np.isposinf(m_vals[2])
+    np.testing.assert_allclose(s_vals[3], 9.0)
+    np.testing.assert_allclose(m_vals[3], 4.5)
+
+    # 3. Log-sum-exp with -inf, +inf, and NaN in both 1D and 2D paths (with zero warnings)
+    with warnings.catch_warnings(record=True) as lse_warns:
+        warnings.simplefilter("always")
+        assert eng._reduce_1d_slice(np.array([-np.inf, -np.inf]), "lse") == -np.inf
+        assert eng._reduce_1d_slice(np.array([np.inf, 1.0]), "lse") == np.inf
+        assert eng._reduce_1d_slice(np.array([np.inf, np.inf]), "lse") == np.inf
+        assert np.isnan(eng._reduce_1d_slice(np.array([np.nan, 1.0]), "lse"))
+
+        arr2d = np.array(
+            [
+                [-np.inf, -np.inf],
+                [np.inf, 1.0],
+                [np.inf, np.inf],
+                [np.nan, 1.0],
+                [0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        res2d = eng._reduce_2d_axis1(arr2d, "lse")
+    assert not lse_warns, f"Unexpected warning in lse reduction: {[str(w.message) for w in lse_warns]}"
+    assert res2d[0] == -np.inf
+    assert res2d[1] == np.inf
+    assert res2d[2] == np.inf
+    assert np.isnan(res2d[3])
+    np.testing.assert_allclose(res2d[4], np.log(2.0))
+
+
+def test_odd_output_linear_stitch_and_nonunit_bins(device: str):
+    """Regression #6: odd output width linear stitching overlap bounds AND
+    default stride / bin alignment for odd out_window with out_bin_size > 1."""
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+
+    def ramp(x: torch.Tensor) -> torch.Tensor:
+        return torch.arange(x.shape[-1], device=x.device, dtype=x.dtype).expand(len(x), -1)
+
+    # 1. Odd out_window=5, out_bin_size=1, stride=2, linear blend: full scope == subquery!
+    pmnn.gvtrack_create_model(
+        "odd_lin", ramp, window=5, out_window=5, tiled="stitch", stitch_stride=2, stitch_blend="linear", device=device
+    )
+    full = pm.gextract("odd_lin", intervals=pd.DataFrame({"chrom": [chrom0], "start": [100], "end": [110]}), iterator=1, progress=False)
+    for pos in range(100, 110):
+        sub = pm.gextract("odd_lin", intervals=pd.DataFrame({"chrom": [chrom0], "start": [pos], "end": [pos + 1]}), iterator=1, progress=False)
+        np.testing.assert_allclose(sub.iloc[0, 3], full.iloc[pos - 100, 3], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(full.iloc[2, 3], 2.0, rtol=1e-6, atol=1e-6)
+
+    # 2. Odd out_window=5, out_bin_size=2 with DEFAULT stitch_stride=None (must choose 4 bp, not 5 bp!)
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+
+    def binned_ramp(x: torch.Tensor) -> torch.Tensor:
+        return torch.arange(5, device=x.device, dtype=x.dtype).expand(len(x), -1)
+
+    pmnn.gvtrack_create_model(
+        "odd_bin2",
+        binned_ramp,
+        window=10,
+        out_window=5,
+        out_bin_size=2,
+        tiled="stitch",
+        stitch_blend="linear",
+        device=device,
+    )
+    full2 = pm.gextract("odd_bin2", intervals=pd.DataFrame({"chrom": [chrom0], "start": [100], "end": [120]}), iterator=2, progress=False)
+    assert len(full2) == 10 and np.all(np.isfinite(full2.iloc[:, 3].to_numpy()))
+    for k in range(10):
+        p = 100 + 2 * k
+        sub2 = pm.gextract("odd_bin2", intervals=pd.DataFrame({"chrom": [chrom0], "start": [p], "end": [p + 2]}), iterator=2, progress=False)
+        np.testing.assert_allclose(sub2.iloc[0, 3], full2.iloc[k, 3], rtol=1e-6, atol=1e-6)
+
+
+def test_reused_track_runner_geometry_and_valid_conv_tiling(device: str):
+    """Regression #7: reused track runner preserves genomic window in bp (not bins)
+    and valid-convolution contiguous tiling accounts for intrinsic model trim."""
+    from pymisha import _shared
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+
+    # 1. Reused track-input runner keeps 400 bp window (NOT 20 bp!)
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def track_fn(x: torch.Tensor) -> torch.Tensor:
+        seen_shapes.append(tuple(x.shape))
+        return x[:, 0, :]
+
+    r_tr = pmnn.gvtrack_create_model(
+        "tr_orig",
+        track_fn,
+        input_type="tracks",
+        tracks=["dense_track"],
+        track_binsize=20,
+        window=400,
+        device=device,
+        tiled=False,
+    )
+    pmnn.gvtrack_create_model(
+        "tr_reused",
+        r_tr,
+        input_type="tracks",
+        tracks=["dense_track"],
+        track_binsize=20,
+        tiled=False,
+    )
+    assert _shared._VTRACKS["tr_orig"]["window"] == 400
+    assert _shared._VTRACKS["tr_reused"]["window"] == 400
+
+    # Conflicting override on reused runner must raise ValueError
+    for bad_kw in (dict(window=200), dict(track_binsize=10)):
+        raised = False
+        try:
+            pmnn.gvtrack_create_model(
+                "tr_bad", r_tr, input_type="tracks", tracks=["dense_track"], tiled=False, **bad_kw
+            )
+        except ValueError:
+            raised = True
+        assert raised
+
+    iv_tr = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [10_020]})
+    df_tr = pm.gextract(["tr_orig", "tr_reused"], intervals=iv_tr, iterator=iv_tr, colnames=["a", "b"], progress=False)
+    np.testing.assert_allclose(df_tr["a"].to_numpy(), df_tr["b"].to_numpy())
+    assert seen_shapes == [(1, 1, 20)]
+
+    # 2. Valid-convolution contiguous tiling (both odd k=3 and even k=4 asymmetric trim)
+    for ksize, in_w, out_w, flank in ((3, 10, 8, 1), (3, 10, 8, 4), (4, 10, 7, 3)):
+        pm.gvtrack_clear()
+        pmnn.clear_model_cache()
+        torch.manual_seed(17 + ksize)
+        conv = nn.Conv1d(4, 1, kernel_size=ksize, padding=0)
+        # Make kernel strongly position-asymmetric so any 1 bp shift fails loudly
+        with torch.no_grad():
+            for p in range(ksize):
+                conv.weight[:, :, p] *= float(p + 1)
+        rw = pmnn.GenericPyTorchRunner(
+            conv, in_window=in_w, out_window=out_w, supports_tiled=True, tile_flank=flank, device=device
+        )
+        rt = pmnn.GenericPyTorchRunner(
+            conv, in_window=in_w, out_window=out_w, supports_tiled=True, tile_flank=flank, device=device
+        )
+        pmnn.gvtrack_create_model("vc_w", rw, window=in_w, tiled=False, reduce="mean")
+        pmnn.gvtrack_create_model("vc_t", rt, window=in_w, tiled=True, tile_flank=flank, reduce="mean")
+        scope = pd.DataFrame({"chrom": [chrom0], "start": [5000], "end": [5060]})
+        cmp = pm.gextract(["vc_w", "vc_t"], intervals=scope, iterator=1, colnames=["w", "t"], progress=False)
+        assert len(cmp) == 60 and rt.n_tiles_scored == 1
+        np.testing.assert_allclose(cmp["t"].to_numpy(), cmp["w"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_registration_validation_and_atomic_multihead(device: str):
+    """Regression #10: reject invalid configs upfront and keep multi-head registration atomic."""
+    from pymisha import _shared
+
+    model = ToySeqCNN()
+    bad_cases = [
+        dict(batch_size=-1),
+        dict(batch_size=0),
+        dict(batch_size=True),
+        dict(tiled="stich"),
+        dict(tiled=1),
+        dict(stitch_blend="invalid"),
+        dict(reduce="not_a_reducer"),
+        dict(tile_size=0),
+        dict(tile_flank=-1),
+        dict(window=0),
+    ]
+    for kwargs in bad_cases:
+        raised = False
+        try:
+            pmnn.gvtrack_create_model("bad_cfg", model, window=kwargs.pop("window", 100), device=device, **kwargs)
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for invalid registration kwargs {kwargs!r}"
+        assert "bad_cfg" not in _shared._VTRACKS
+
+    # Atomic multi-head registration: invalid 2nd head must NOT leave 1st head installed or overwritten!
+    class DummyCheri(nn.Module):
+        signal_groups = [1]
+
+        def forward(self, x):
+            return torch.zeros((len(x), 1, 10), device=x.device), torch.zeros((len(x), 1), device=x.device)
+
+    pmnn.gvtrack_create_model("at_count", model, window=100, head="scalar", device=device, tiled=False)
+    orig_cfg = _shared._VTRACKS["at_count"]
+    raised_atom = False
+    try:
+        pmnn.gvtrack_create_cherimoya(
+            "at", DummyCheri(), in_window=10, out_window=10, heads=("count", "nonexistent_head"), device=device
+        )
+    except ValueError:
+        raised_atom = True
+    assert raised_atom
+    assert _shared._VTRACKS["at_count"] is orig_cfg, "Failed multi-head registration overwrote pre-existing entry!"
+
+    raised_fresh = False
+    try:
+        pmnn.gvtrack_create_cherimoya(
+            "at2", DummyCheri(), in_window=10, out_window=10, heads=("count", "nonexistent_head"), device=device
+        )
+    except ValueError:
+        raised_fresh = True
+    assert raised_fresh
+    assert "at2_count" not in _shared._VTRACKS
+
+
+def test_variants_import_order_and_exact_default_reach(device: str):
+    """Regressions #12 and #13: import-order-safe gextract_variants + exact default reach filtering."""
+    if not hasattr(pm, "gextract_variants"):
+        pytest.skip("gextract_variants requires pymisha >= 0.20")
+
+    from pymisha import variants as pm_variants
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+
+    # 1. Import-order invariance (#12): calling the underlying unwrapped entry point
+    #    (identical to `from pymisha import gextract_variants` before install(pm))
+    #    must still force window mode on both ref and alt!
+    def ramp(x: torch.Tensor) -> torch.Tensor:
+        return torch.arange(x.shape[-1], device=x.device, dtype=x.dtype).expand(len(x), -1)
+
+    pmnn.gvtrack_create_model(
+        "var_ramp", ramp, window=100, tiled="stitch", stitch_stride=20, stitch_blend="crop",
+        variant_reach=0, device=device,
+    )
+    iv1 = pd.DataFrame({"chrom": [chrom0], "start": [102], "end": [103]})
+    for fn in (pm.gextract_variants, pm_variants.gextract_variants):
+        res = fn("var_ramp", iv1, iterator=1)
+        assert res is not None and len(res) == 3
+        np.testing.assert_allclose(res["var_ramp.ref"].to_numpy(), 50.0)
+        np.testing.assert_allclose(res["var_ramp.alt"].to_numpy(), 50.0)
+
+    # 2. Exact default reach filtering (#13): wide bin [100, 140) with window=10 reads ONLY [115, 125)
+    def ones(x: torch.Tensor) -> torch.Tensor:
+        return torch.ones((len(x), x.shape[-1]), device=x.device, dtype=x.dtype)
+
+    pmnn.gvtrack_create_model("var_small", ones, window=10, tiled=False, device=device)
+    iv_wide = pd.DataFrame({"chrom": [chrom0], "start": [100], "end": [140]})
+    res_wide = pm.gextract_variants("var_small", iv_wide, iterator=iv_wide)
+    assert res_wide is not None
+    assert int(res_wide["pos"].min()) == 115 and int(res_wide["pos"].max()) == 124
+    assert len(res_wide) == 10 * 3
+
+    # One-base bin [100, 101) with window=10 reads [95, 105)
+    iv_one = pd.DataFrame({"chrom": [chrom0], "start": [100], "end": [101]})
+    res_one = pm.gextract_variants("var_small", iv_one, iterator=iv_one)
+    assert res_one is not None
+    assert int(res_one["pos"].min()) == 95 and int(res_one["pos"].max()) == 104
+    assert len(res_one) == 10 * 3
+
+    # Chromosome boundary clipped interval [0, 10) with window=20 -> mid=5, read [-5, 15) clipped to [0, 15)
+    pmnn.gvtrack_create_model("var_edge", ones, window=20, tiled=False, device=device)
+    iv_edge = pd.DataFrame({"chrom": [chrom0], "start": [0], "end": [10]})
+    res_edge = pm.gextract_variants("var_edge", iv_edge, iterator=iv_edge)
+    assert res_edge is not None
+    assert int(res_edge["pos"].min()) == 0 and int(res_edge["pos"].max()) == 14
+    assert len(res_edge) == 15 * 3
+
+    # Mixed expression (model + native PWM sequence vtrack): union retains PWM-only positions!
+    pssm = np.array([[0.7, 0.1, 0.1, 0.1], [0.1, 0.7, 0.1, 0.1], [0.1, 0.1, 0.7, 0.1]])
+    pm.gvtrack_create("var_pwm", None, "pwm.max", pssm=pssm, bidirect=False)
+    res_mix = pm.gextract_variants("var_small + var_pwm", iv_wide, iterator=iv_wide)
+    assert res_mix is not None
+    # PWM reads [100, 140 + 2) = [100, 142), which includes positions outside [115, 125)
+    assert int(res_mix["pos"].min()) == 100 and int(res_mix["pos"].max()) == 141
+
+
+def test_collapsed_shifted_intervals_and_2d_dim_projection(device: str):
+    """Regressions #15 (collapsed shifted intervals -> NaN consistently across all modes)
+    and #16 (gvtrack_iterator(dim=1|2) on 2D intervals)."""
+    all_ch = pm.gintervals_all()
+    chrom0 = str(all_ch["chrom"].iloc[0])
+    chrom1 = str(all_ch["chrom"].iloc[1]) if len(all_ch) > 1 else chrom0
+
+    def ones(x: torch.Tensor) -> torch.Tensor:
+        return torch.ones((len(x), x.shape[-1]), device=x.device, dtype=x.dtype)
+
+    # 1. Collapsed (zero-width & inverted) shifted intervals across window, tiled, and stitch modes
+    for mode_kw in (
+        dict(tiled=False),
+        dict(tiled=True, supports_tiled=True, tile_flank=4),
+        dict(tiled="stitch", stitch_stride=10, stitch_blend="crop"),
+    ):
+        for sh_s, sh_e in ((8, -8), (5, -5)):
+            pm.gvtrack_clear()
+            pmnn.clear_model_cache()
+            pmnn.gvtrack_create_model(
+                "emp_vt", ones, window=20, sshift=sh_s, eshift=sh_e, device=device, **mode_kw
+            )
+            iv_bad = pd.DataFrame({"chrom": [chrom0], "start": [100], "end": [110]})
+            r_bad = pm.gextract("emp_vt", intervals=iv_bad, iterator=iv_bad, colnames=["v"], progress=False)
+            assert np.isnan(r_bad["v"].iloc[0]), f"Collapsed interval must be NaN under {mode_kw}"
+
+            # Mixed valid + collapsed intervals in the same batch/tile!
+            iv_mix = pd.DataFrame({
+                "chrom": [chrom0, chrom0, chrom0],
+                "start": [100, 120, 160],
+                "end": [110, 150, 170],
+            })
+            r_mix = pm.gextract("emp_vt", intervals=iv_mix, iterator=iv_mix, colnames=["v"], progress=False)
+            r_mix = r_mix.sort_values("intervalID").reset_index(drop=True)
+            assert np.isnan(r_mix["v"].iloc[0])
+            np.testing.assert_allclose(r_mix["v"].iloc[1], 1.0)
+            assert np.isnan(r_mix["v"].iloc[2])
+
+    # 2. 2D interval projection via gvtrack_iterator(..., dim=1 | 2)
+    pm.gvtrack_clear()
+    pmnn.clear_model_cache()
+    model = ToySeqCNN()
+    r = pmnn.gvtrack_create_model("d_ax1", model, window=100, head="h0", device=device, tiled=False)
+    pmnn.gvtrack_create_model("d_ax2", r, window=100, head="h0", tiled=False)
+    pmnn.gvtrack_create_model("d_nodim", r, window=100, head="h0", tiled=False)
+    pm.gvtrack_iterator("d_ax1", dim=1)
+    pm.gvtrack_iterator("d_ax2", dim=2)
+
+    cells = pd.DataFrame({
+        "chrom1": [chrom0, chrom0],
+        "start1": [1000, 3000],
+        "end1": [1020, 3020],
+        "chrom2": [chrom1, chrom0],
+        "start2": [2000, 5000],
+        "end2": [2020, 5020],
+    })
+    df_2d = pm.gextract(
+        ["d_ax1", "d_ax2"], intervals=cells, iterator=cells, colnames=["a1", "a2"], progress=False
+    ).sort_values("intervalID").reset_index(drop=True)
+
+    iv1 = pd.DataFrame({"chrom": cells["chrom1"], "start": cells["start1"], "end": cells["end1"]})
+    iv2 = pd.DataFrame({"chrom": cells["chrom2"], "start": cells["start2"], "end": cells["end2"]})
+    ref1 = pm.gextract("d_nodim", intervals=iv1, iterator=iv1, colnames=["v"], progress=False).sort_values("intervalID")["v"].to_numpy()
+    ref2 = pm.gextract("d_nodim", intervals=iv2, iterator=iv2, colnames=["v"], progress=False).sort_values("intervalID")["v"].to_numpy()
+
+    np.testing.assert_allclose(df_2d["a1"].to_numpy(), ref1, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(df_2d["a2"].to_numpy(), ref2, rtol=1e-5, atol=1e-5)
+
+    # Evaluating a 1D model vtrack on 2D intervals without dim=1|2 must raise ValueError (not KeyError)
+    raised_2d = False
+    try:
+        pm.gextract("d_nodim", intervals=cells, iterator=cells, progress=False)
+    except ValueError:
+        raised_2d = True
+    assert raised_2d
+
+
+def test_synthetic_cuthead_v4_contracts(device: str):
+    """Regressions #1, #8, and #14 on synthetic CutHeadV4 mocks covering:
+    - 8-tuple base_fields() with h_lse
+    - biophysical count_head_mode routing through forward_cond
+    - bank-free (local_heads) model
+    - right_end_mode='exact_joint' passing log_w4 to marginal_1d_probs + bond-aligned tiled lam_int
+    - P_nuc queried alone in tiled=True (both nuc=True and nuc=False)
+    - reusing CutHeadV4Runner with a different cond= selector
+    """
+
+    class _MockBias(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.center_mode = "ema"
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def _raw(self, x: torch.Tensor) -> torch.Tensor:
+            return x[:, 0, :] * 0.2
+
+        def forward(self, x: torch.Tensor):
+            rL = self._raw(x)
+            rR = self._raw(x.flip((1, 2))).flip((1,))
+            return rL - 0.1, rR - 0.1
+
+    class _MockPhysics(nn.Module):
+        def __init__(self, right_end_mode: str = "exact_joint", scale: float = 1.0) -> None:
+            super().__init__()
+            self.right_end_mode = right_end_mode
+            self.scale = scale
+            self.tether_w_raw = nn.Parameter(torch.zeros(1))
+            self.register_buffer("K_tether", torch.ones(1, 1, 3) / 3.0)
+            self.tether_half = 1
+            self.c_bg_raw = nn.Parameter(torch.zeros(1))
+            self.seen_log_w4: list[bool] = []
+
+        def marginal_1d_probs(self, logits_2d, log_R_sharp=None, log_w4=None):
+            self.seen_log_w4.append(log_w4 is not None)
+            b = logits_2d.shape[0]
+            pL = torch.full((b, 1000), 0.1 * self.scale, device=logits_2d.device)
+            pR = torch.full((b, 1000), (0.9 if log_w4 is not None else 0.5) * self.scale, device=logits_2d.device)
+            return torch.stack([pL, pR], dim=1)
+
+    class _MockLocalHeads(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("o_ref", torch.tensor(0.5))
+
+        def dna_raw(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.full((len(x), 1, x.shape[-1]), 0.4, device=x.device)
+
+        def fields(self, slot, O, c=0):
+            g_loc = slot[:, 0, :] * (c + 1)
+            p_mot = torch.full_like(O, 0.2)
+            return g_loc, p_mot, p_mot, p_mot, None
+
+    class _MockCutHead(nn.Module):
+        def __init__(self, *, nuc: bool, has_bank: bool, count_mode: str) -> None:
+            super().__init__()
+            self.n_cond = 2
+            self.cond_names = ["C0", "C1"]
+            self.nuc = nuc
+            self.count_head_mode = count_mode
+            self.K = 2 if has_bank else 0
+            self.mnase_bias = _MockBias()
+            self.bank = None if not has_bank else _MockLocalHeads()
+            self.local_heads = _MockLocalHeads()
+            self.physics_c = nn.ModuleList([_MockPhysics("exact_joint", 1.0), _MockPhysics("exact_joint", 2.0)])
+            self.count_heads = nn.ModuleList([nn.Linear(4, 1), nn.Linear(4, 1)])
+
+        def backbone(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.full((len(x), 4, x.shape[-1]), 0.5, device=x.device)
+
+        def openness(self, h: torch.Tensor) -> torch.Tensor:
+            return torch.full((len(h), h.shape[-1]), 0.6, device=h.device)
+
+        def nuc_protection(self, h: torch.Tensor, return_hazard: bool = False):
+            pn = torch.full((len(h), h.shape[-1]), 0.25, device=h.device)
+            if return_hazard:
+                return pn, pn, pn
+            return pn, pn
+
+        def base_fields(self, x: torch.Tensor):
+            h = self.backbone(x)
+            h_out = h[:, :, 557:1557]
+            h_pool = h_out.mean(dim=-1)
+            h_lse = torch.logsumexp(h_out, dim=-1)
+            O = self.openness(h)
+            lbL, lbR = self.mnase_bias(x.float())
+            slot = self.local_heads.dna_raw(x)
+            if self.nuc:
+                pn, _, hn = self.nuc_protection(h, return_hazard=True)
+            else:
+                pn, hn = None, None
+            # 8-tuple!
+            return O, lbL, lbR, slot, pn, hn, h_pool, h_lse
+
+        def forward_cond(self, base, c=0, return_tracks=False):
+            assert len(base) == 8, f"Expected full 8-tuple passed to forward_cond, got {len(base)}"
+            O, lbL, lbR, slot, pn, _hn, h_pool, h_lse = base
+            sl = slice(557, 1557)
+            g_loc, p_mot, _, _, _ = self.local_heads.fields(slot, O, c=c)
+            p_tot = (1.0 - (1.0 - p_mot) * (1.0 - pn)) if pn is not None else p_mot
+            G = O * g_loc
+            E = (1.0 - p_tot).clamp(min=1e-4)
+            A = torch.full_like(O, 0.8 * (c + 1))
+            beta_bond = torch.exp(0.5 * (lbL[:, 1:] + lbR[:, :-1]))
+            lam_int = torch.nn.functional.pad(
+                0.5 * (A[:, :-1] + A[:, 1:]) * 0.5 * (E[:, :-1] + E[:, 1:]) * beta_bond, (0, 1)
+            )
+            logits_2d = torch.zeros((len(O), 2, 1000), device=O.device)
+            plc = torch.full((len(O),), 3.5 + float(c), device=O.device)
+            tracks = {
+                "G": G[:, sl],
+                "G_local": g_loc[:, sl],
+                "O": O[:, sl],
+                "P": p_tot[:, sl],
+                "P_motif": p_mot[:, sl],
+                "P_nuc": pn[:, sl] if pn is not None else torch.zeros_like(p_mot[:, sl]),
+                "E": E[:, sl],
+                "A": A[:, sl],
+                "lam_int": lam_int[:, sl],
+                "log_beta_L": lbL[:, sl],
+                "log_beta_R": lbR[:, sl],
+                "log_phys_rate": torch.full((len(O),), 1.2 + float(c), device=O.device),
+                "log_R_sharp": torch.zeros_like(O),
+                "log_w4": torch.zeros((len(O), 2, 1000, 4), device=O.device),
+            }
+            return logits_2d, plc, tracks
+
+    x = np.zeros((2, 4, 2114), dtype=np.float32)
+    x[:, 0, ::2] = 1.0
+
+    # 1. Bank-free + biophysical count head + 8-tuple + exact_joint log_w4 + P_nuc tiled=True
+    m_nuc = _MockCutHead(nuc=True, has_bank=False, count_mode="biophysical")
+    r_c0 = pmnn.CutHeadV4Runner(m_nuc, cond=0, device=device)
+    out = r_c0.predict_windows(x, ["log1p_count", "G", "P_nuc", "prob_right", "lam_int"])
+    np.testing.assert_allclose(out["log1p_count"], [3.5, 3.5])
+    np.testing.assert_allclose(out["P_nuc"], 0.25)
+    # exact_joint MUST pass log_w4 so prob_right is 0.9 (not fallback 0.5)!
+    assert m_nuc.physics_c[0].seen_log_w4 == [True]
+    np.testing.assert_allclose(out["prob_right"], 0.9)
+
+    # P_nuc alone in tiled=True on BOTH nuc=True and nuc=False models
+    x_tile = np.zeros((1, 4, 2214), dtype=np.float32)
+    x_tile[:, 0, ::2] = 1.0
+    t_pnuc = r_c0.predict_tile(x_tile, ["P_nuc"], flank=1057)
+    assert t_pnuc["P_nuc"].shape == (100,)
+    np.testing.assert_allclose(t_pnuc["P_nuc"], 0.25)
+
+    # Tiled lam_int under right_end_mode="exact_joint" must use bond-aligned formula (NOT legacy beta_mid!)
+    t_lam = r_c0.predict_tile(x_tile, ["lam_int"], flank=1057)["lam_int"]
+    assert t_lam.shape == (100,) and np.all(np.isfinite(t_lam))
+    # Verify bond-aligned beta_bond differs from legacy beta_mid on alternating A/N sequence
+    lbL_t, lbR_t = r_c0._compute_mnase_bias(torch.from_numpy(x_tile).to(r_c0.device))
+    beta_bond_expected = torch.exp(0.5 * (lbL_t[:, 1:] + lbR_t[:, :-1]))[0, 1057:1157].cpu().numpy()
+    beta_mid_legacy = torch.exp(0.5 * (lbL_t + lbR_t))[0, 1057:1157].cpu().numpy()
+    assert not np.allclose(beta_bond_expected, beta_mid_legacy)
+    # Ratio of tiled lam_int to beta_bond must be constant (A_bond * E_bond is constant here)
+    ratios = t_lam / beta_bond_expected
+    np.testing.assert_allclose(ratios, ratios[0], rtol=1e-5, atol=1e-5)
+
+    # nuc=False: P_nuc alone in tiled=True must return zeros (not KeyError)
+    m_nonuc = _MockCutHead(nuc=False, has_bank=False, count_mode="biophysical")
+    r_nonuc = pmnn.CutHeadV4Runner(m_nonuc, cond=0, device=device)
+    t_pnuc0 = r_nonuc.predict_tile(x_tile, ["P_nuc"], flank=1057)
+    assert t_pnuc0["P_nuc"].shape == (100,)
+    np.testing.assert_allclose(t_pnuc0["P_nuc"], 0.0)
+
+    # Reusing CutHeadV4Runner with a DIFFERENT cond= must score the requested condition (#14)
+    r_c1, _ = pmnn.gvtrack_create_cuthead("ch_c1", r_c0, cond="C1", heads="log1p_count", tiled=False)
+    assert r_c1.model is r_c0.model and r_c1.cond == 1
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0], "start": [2000], "end": [2020]})
+    v_c1 = float(pm.gextract("ch_c1", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
+    np.testing.assert_allclose(v_c1, 4.5)
+
+
+def test_hotpath_chrom_sizes_no_gdb_info_reread(device: str):
+    """Improvement #2: hot-path gextract must not call pm.gdb_info() on chrom-size cache hits,
+    and must still invalidate automatically on pm.gsetroot()."""
+    from unittest.mock import patch
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0], "start": [1000], "end": [1020]})
+    pmnn.gvtrack_create_model(
+        "hp_vt", lambda x: x.sum(dim=(1, 2)), window=20, device=device, tiled=False
+    )
+    # Warm chrom_sizes cache
+    v0 = float(pm.gextract("hp_vt", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
+
+    # Subsequent calls MUST NOT invoke pm.gdb_info()!
+    with patch.object(pm, "gdb_info", side_effect=AssertionError("gdb_info should not be called on cache hit")):
+        v1 = float(pm.gextract("hp_vt", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
+    np.testing.assert_allclose(v1, v0)

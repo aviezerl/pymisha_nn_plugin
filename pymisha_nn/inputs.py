@@ -6,10 +6,12 @@ Adheres strictly to pymisha conventions:
 - Uses integer division // 2 for interval midpoints (A7).
 - Zero-pads out-of-chromosome-bound overhangs rather than silently truncating.
 - Deduplicates reference window fetches when scoring many variants per locus.
+- Avoids rereading DB metadata files (e.g. ``chrom_sizes.txt``) on cache hits.
 """
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Sequence
 
 import numpy as np
@@ -33,16 +35,50 @@ _OHE_LUT[1, 1] = 1.0
 _OHE_LUT[2, 2] = 1.0
 _OHE_LUT[3, 3] = 1.0
 
+_CHROM_SIZE_LOCK = threading.RLock()
 _CHROM_SIZE_CACHE: tuple[str, dict[str, int]] | None = None
 
 
-def get_chrom_sizes(pm: Any) -> dict[str, int]:
-    """Return {chrom: length} for the active pymisha database, cached per groot."""
-    global _CHROM_SIZE_CACHE
+def _fast_groot_key(pm: Any) -> str:
+    """Return active genome root string without triggering disk I/O when possible."""
+    shared = getattr(pm, "_shared", None)
+    if shared is None:
+        try:
+            from pymisha import _shared as shared  # type: ignore[assignment]
+        except Exception:
+            shared = None
+    if shared is not None:
+        groot = getattr(shared, "_GROOT", None)
+        if groot is not None:
+            return str(groot)
     info = pm.gdb_info()
-    db_path = str(info.get("path", "")) if isinstance(info, dict) else str(info)
-    if _CHROM_SIZE_CACHE is not None and _CHROM_SIZE_CACHE[0] == db_path:
-        return _CHROM_SIZE_CACHE[1]
+    return str(info.get("path", "")) if isinstance(info, dict) else str(info)
+
+
+def get_db_cache_key(pm: Any) -> tuple[str, str, tuple[str, ...]]:
+    """Return an in-memory DB identity key ``(groot, uroot, datasets)`` for query caches."""
+    shared = getattr(pm, "_shared", None)
+    if shared is None:
+        try:
+            from pymisha import _shared as shared  # type: ignore[assignment]
+        except Exception:
+            shared = None
+    if shared is not None and getattr(shared, "_GROOT", None) is not None:
+        groot = str(shared._GROOT)
+        uroot = str(getattr(shared, "_UROOT", "") or "")
+        datasets = tuple(str(d) for d in (getattr(shared, "_GDATASETS", None) or ()))
+        return (groot, uroot, datasets)
+    return (_fast_groot_key(pm), "", ())
+
+
+def get_chrom_sizes(pm: Any) -> dict[str, int]:
+    """Return {chrom: length} for the active pymisha database, cached per groot
+    without re-parsing ``chrom_sizes.txt`` on cache hits."""
+    global _CHROM_SIZE_CACHE
+    db_path = _fast_groot_key(pm)
+    with _CHROM_SIZE_LOCK:
+        if _CHROM_SIZE_CACHE is not None and _CHROM_SIZE_CACHE[0] == db_path:
+            return _CHROM_SIZE_CACHE[1]
     all_iv = pm.gintervals_all()
     sizes = dict(
         zip(
@@ -51,14 +87,16 @@ def get_chrom_sizes(pm: Any) -> dict[str, int]:
             strict=True,
         )
     )
-    _CHROM_SIZE_CACHE = (db_path, sizes)
+    with _CHROM_SIZE_LOCK:
+        _CHROM_SIZE_CACHE = (db_path, sizes)
     return sizes
 
 
 def invalidate_chrom_size_cache() -> None:
     """Clear the cached chromosome size table (e.g. after switching genomes)."""
     global _CHROM_SIZE_CACHE
-    _CHROM_SIZE_CACHE = None
+    with _CHROM_SIZE_LOCK:
+        _CHROM_SIZE_CACHE = None
 
 
 def encode_sequences_to_onehot(
@@ -104,6 +142,7 @@ def extract_seq_windows_onehot(
     *,
     subs: tuple[np.ndarray, np.ndarray] | None = None,
     use_gseq_onehot: bool = True,
+    chrom_sizes: dict[str, int] | None = None,
 ) -> np.ndarray:
     """Extract (N, 4, window) float32 one-hot DNA windows from the active pymisha DB.
 
@@ -122,6 +161,8 @@ def extract_seq_windows_onehot(
         ``pos`` is 0-based genomic coordinate, ``base_code`` in {0,1,2,3} or -1 (no sub).
     use_gseq_onehot : bool, default True
         Use ``pm.gseq_onehot`` C++ fast path when available and all windows are in-bounds.
+    chrom_sizes : dict[str, int], optional
+        Pre-fetched chromosome lengths (reused across super-batches when provided).
 
     Returns
     -------
@@ -134,6 +175,7 @@ def extract_seq_windows_onehot(
     chroms_str = np.asarray(chroms, dtype=object)
     ws = np.asarray(win_starts, dtype=np.int64)
     we = ws + int(window)
+    sizes = chrom_sizes if chrom_sizes is not None else get_chrom_sizes(pm)
 
     # Deduplicate identical (chrom, win_start) windows — huge speedup under
     # gextract_variants / ISM where hundreds of variants share the same locus.
@@ -154,14 +196,14 @@ def extract_seq_windows_onehot(
                 window,
                 subs=None,
                 use_gseq_onehot=use_gseq_onehot,
+                chrom_sizes=sizes,
             )
             ohe = u_ohe[uniq_codes].copy()
             _apply_subs_inplace(ohe, ws, window, subs)
             return ohe
 
-    chrom_sizes = get_chrom_sizes(pm)
     clens = np.fromiter(
-        (chrom_sizes[str(c)] for c in chroms_str), dtype=np.int64, count=n
+        (sizes[str(c)] for c in chroms_str), dtype=np.int64, count=n
     )
 
     c_starts = np.maximum(ws, 0)
@@ -231,6 +273,8 @@ def extract_seq_tile_onehot(
     chrom: str,
     tile_start: int,
     tile_end: int,
+    *,
+    chrom_sizes: dict[str, int] | None = None,
 ) -> np.ndarray:
     """Extract one contiguous DNA tile [tile_start, tile_end) as (1, 4, L) float32.
 
@@ -243,6 +287,7 @@ def extract_seq_tile_onehot(
         np.array([tile_start], dtype=np.int64),
         width,
         subs=None,
+        chrom_sizes=chrom_sizes,
     )
 
 
@@ -255,6 +300,7 @@ def extract_track_windows_tensor(
     *,
     binsize: int,
     fill_nan: float = 0.0,
+    chrom_sizes: dict[str, int] | None = None,
 ) -> np.ndarray:
     """Extract multi-track input windows as (N, C, L_bins) float32 tensor.
 
@@ -275,9 +321,9 @@ def extract_track_windows_tensor(
     chroms_str = np.asarray(chroms, dtype=object)
     ws = np.asarray(win_starts, dtype=np.int64)
     we = ws + int(window)
-    chrom_sizes = get_chrom_sizes(pm)
+    sizes = chrom_sizes if chrom_sizes is not None else get_chrom_sizes(pm)
     clens = np.fromiter(
-        (chrom_sizes[str(ch)] for ch in chroms_str), dtype=np.int64, count=n
+        (sizes[str(ch)] for ch in chroms_str), dtype=np.int64, count=n
     )
     all_in_bounds = bool(np.all((ws >= 0) & (we <= clens)))
 
