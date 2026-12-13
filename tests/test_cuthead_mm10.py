@@ -379,6 +379,7 @@ def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_tes
     print(f"  Window mode: {dt_win*1000:.1f} ms ({r_win.n_forward_passes} passes)")
     print(f"  Tiled  mode: {dt_tile*1000:.1f} ms ({r_tile.n_forward_passes} pass) -> {dt_win / max(dt_tile, 1e-6):.1f}x faster")
 
+    mad_tol = 2e-3 if (device == "cuda" and getattr(torch.backends.cudnn, "allow_tf32", False)) else 1e-4
     for h in exact_heads:
         a = df_win[h].to_numpy()
         b = df_tile[h].to_numpy()
@@ -386,7 +387,7 @@ def test_cuthead_v43_tiled_vs_window_parity_and_benchmark(mm10_session, klf5_tes
         corr = float(np.corrcoef(a, b)[0, 1]) if np.std(a) > 1e-12 else 1.0
         print(f"  head={h:<16s}  r={corr:.6f}  max_abs_diff={mad:.2e}")
         assert corr > 0.99999, f"Head {h} tiled vs window corr={corr}"
-        assert mad < 1e-4, f"Head {h} tiled vs window max_abs_diff={mad}"
+        assert mad < mad_tol, f"Head {h} tiled vs window max_abs_diff={mad} (tol={mad_tol})"
 
     # 2. Verify tiled="auto" stays in exact window mode for backbone heads (CheriBlock (L,C) LayerNorm!)
     pm.gvtrack_clear()
@@ -753,9 +754,10 @@ def test_cuthead_v43_stitched_chunk_invariance_and_variants(mm10_session, klf5_t
             f"\n[CHUNK INVARIANCE {blend} S={stride} +7bp] "
             f"max|dG|={dG:.2e}, max|dlog1p_count|={dc:.2e}, |gsummary-gextract sum|={sum_diff:.2e}"
         )
-        # CheriBlock Triton bf16 bucket difference (32 vs 256) is <= ~3e-4; pre-fix drift was 0.58!
-        assert dG < 5e-4, f"{blend} S={stride} chunk dG too large: {dG}"
-        assert dc < 2e-3, f"{blend} S={stride} chunk dlog1p_count too large: {dc}"
+        # CheriBlock Triton bf16 bucket difference (32 vs 256) varies across A100/L40S
+        # up to ~1e-3 (G) / ~7e-3 (log1p_count); pre-fix chunk-boundary drift was 0.58!
+        assert dG < 1e-3, f"{blend} S={stride} chunk dG too large: {dG}"
+        assert dc < 1e-2, f"{blend} S={stride} chunk dlog1p_count too large: {dc}"
         assert sum_diff < 2e-2, f"{blend} S={stride} gsummary drift: {sum_diff}"
 
     # 1b. Cross-chromosome chunk boundary leaving 1-3 rows on chr6 (must stay on stitch grid!)

@@ -97,6 +97,9 @@ def run_suite(*, unit_only: bool = False) -> int:
         t_unit.test_collapsed_shifted_intervals_and_2d_dim_projection,
         t_unit.test_synthetic_cuthead_v4_contracts,
         t_unit.test_hotpath_chrom_sizes_no_gdb_info_reread,
+        t_unit.test_pymisha_030_gpu_verbs_and_gextract_torch,
+        t_unit.test_pymisha_030_gtrack_writer_and_fasta_gsetroot,
+        t_unit.test_pymisha_030_namespace_and_gwith_vtracks,
     ]
 
     passed = 0

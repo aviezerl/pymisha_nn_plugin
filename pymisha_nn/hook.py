@@ -1,20 +1,26 @@
-"""Idempotent runtime hooks into pymisha's virtual-track, query & variant evaluators.
+"""Idempotent runtime hooks into pymisha's virtual-track, GPU, query & variant evaluators.
 
 Does NOT modify any files in the installed pymisha conda environment.
 Calling ``install(pm)`` (done automatically when creating a model vtrack)
-wraps three minimal extension points in pymisha:
+wraps four minimal extension points in pymisha:
 
 1. ``_compute_vtrack_values`` across ``vtracks``, ``extract``, ``summary``,
    and ``variants`` — routes ``kind == "model"`` vtracks to ``pymisha_nn``.
-2. ``variants._gvariants_reach``, ``variants._gvariants_bin_positions``, and
+2. ``_gpu.Resident.vtrack`` (pymisha >= 0.29) — routes ``kind == "model"``
+   vtracks evaluated via ``gextract_torch`` or ``device="cuda"`` / ``device="cpu"``
+   on ``gextract``, ``gscreen``, ``gsummary``, ``gquantiles``, ``gdist``, ``gcor``,
+   ``glookup``, ``gpartition``, ``gtrack_create``, ``gextract_matrix``, and
+   ``gextract_windows`` directly to ``pymisha_nn`` and returns device tensors.
+3. ``variants._gvariants_reach``, ``variants._gvariants_bin_positions``, and
    ``variants._gextract_variants_impl`` (resolved at call time by BOTH
    ``pm.gextract_variants`` and an earlier ``from pymisha import gextract_variants``)
    — supplies sequence reach, filters default reach candidates to exact per-row
    model input windows before scoring, and forces exact window mode with uniform
    batch bucketing for both ``ref`` and ``alt`` evaluations.
-3. Top-level query entry points (``gextract``, ``gextract_matrix``,
-   ``gextract_windows``, ``gscreen``, ``gsummary``, ``gquantiles``, ``gdist``,
-   ``gcor``, ``gintervals_summary``, ``gintervals_quantiles``, ``gbins_summary``)
+4. Top-level query entry points (``gextract``, ``gextract_torch``, ``gextract_matrix``,
+   ``gextract_windows``, ``gextract_to_npy``, ``gscreen``, ``gsummary``, ``gquantiles``,
+   ``gdist``, ``gcor``, ``glookup``, ``gpartition``, ``gsample``, ``gtrack_create``,
+   ``gintervals_summary``, ``gintervals_quantiles``, ``gbins_summary``, ``gbins_quantiles``)
    — scopes:
      - which sibling model vtracks are active (never computing unused heads),
      - automatic cache cleanup when the query exits (no lingering multi-GB arrays),
@@ -33,6 +39,7 @@ import threading
 from typing import Any, Callable
 
 import numpy as np
+import pandas as pd
 
 from .engine import _current_ctx, compute_model_vtrack, get_model_variant_reach, query_scope
 
@@ -183,6 +190,23 @@ def _windows_tracks_arg(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[A
     return []
 
 
+def _glookup_expr_args(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    # glookup(lookup_table, expr1, breaks1, expr2, breaks2, ...)
+    return list(args[1::2])
+
+
+def _gtrack_create_expr_arg(args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[Any]:
+    # gtrack_create(track, description, expr, ...)
+    if len(args) > 2:
+        return [args[2]]
+    if "expr" in kwargs:
+        return [kwargs["expr"]]
+    return []
+
+
+_HOOK_GLOBALS = globals()
+
+
 def _patched_caller_namespace(depth: int = 1) -> dict[str, Any]:
     """Drop-in replacement for ``pymisha.expr._caller_namespace`` that skips
     any ``pymisha_nn.hook`` wrapper frames so user Python variables in
@@ -226,7 +250,23 @@ def install(pm: Any) -> Any:
 
     # Keep user Python variable resolution identical before and after install()
     # across all pymisha verbs (including queries with no model vtracks).
-    if hasattr(pm_expr, "_caller_namespace"):
+    # On pymisha >= 0.30, expr._is_pymisha_frame is used by BOTH _caller_namespace
+    # and the C++ _scan_namespace bridge, preserving _hidden_globals and enclosing
+    # scope semantics without replacing _caller_namespace.
+    if hasattr(pm_expr, "_is_pymisha_frame"):
+        orig_is_pm_frame = pm_expr._is_pymisha_frame
+
+        def _patched_is_pymisha_frame(frame: Any) -> bool:
+            if frame.f_globals is _HOOK_GLOBALS:
+                return True
+            return bool(orig_is_pm_frame(frame))
+
+        pm_expr._is_pymisha_frame = _patched_is_pymisha_frame
+        try:
+            from pymisha import windows as pm_windows
+        except ImportError:
+            pm_windows = None
+    elif hasattr(pm_expr, "_caller_namespace"):
         pm_expr._caller_namespace = _patched_caller_namespace
         if hasattr(extract, "_caller_namespace"):
             extract._caller_namespace = _patched_caller_namespace
@@ -262,11 +302,54 @@ def install(pm: Any) -> Any:
     extract._compute_vtrack_values = _patched_compute_vtrack_values
     summary._compute_vtrack_values = _patched_compute_vtrack_values
 
+    # Hook pymisha._gpu (pymisha >= 0.29) so gextract_torch and all device=... verbs
+    # natively evaluate kind == "model" virtual tracks and return device tensors.
+    try:
+        from pymisha import _gpu as pm_gpu
+    except ImportError:
+        pm_gpu = None
+
+    if pm_gpu is not None:
+        if hasattr(pm_gpu, "Resident") and hasattr(pm_gpu.Resident, "vtrack"):
+            orig_gpu_vtrack = pm_gpu.Resident.vtrack
+
+            def _patched_gpu_vtrack(self: Any, name: str, c: Any, s: Any, e: Any) -> Any:
+                cfg = _shared._VTRACKS.get(name)
+                if cfg is not None and cfg.get("kind") == "model":
+                    if cfg.get("dim"):
+                        return orig_gpu_vtrack(self, name, c, s, e)
+                    if len(c) == 0:
+                        return self.torch.empty(0, dtype=self.torch.float64, device=self.device)
+                    chroms = np.asarray(self.names, dtype=object)[c.detach().cpu().numpy()]
+                    intervals_df = pd.DataFrame(
+                        {
+                            "chrom": chroms,
+                            "start": s.detach().cpu().numpy().astype(np.int64, copy=False),
+                            "end": e.detach().cpu().numpy().astype(np.int64, copy=False),
+                        }
+                    )
+                    vals = compute_model_vtrack(pm, name, cfg, intervals_df)
+                    return self.torch.as_tensor(
+                        np.asarray(vals, dtype=np.float64),
+                        dtype=self.torch.float64,
+                        device=self.device,
+                    )
+                return orig_gpu_vtrack(self, name, c, s, e)
+
+            pm_gpu.Resident.vtrack = _patched_gpu_vtrack
+
+        if hasattr(pm_gpu, "gextract_torch"):
+            wrapped_gt = _wrap_query_fn(pm, pm_gpu.gextract_torch, _first_arg_or_expr)
+            pm_gpu.gextract_torch = wrapped_gt
+            if hasattr(pm, "gextract_torch"):
+                pm.gextract_torch = wrapped_gt
+
     # Wrap top-level query entry points for active-head filtering, cache release,
     # and scoped CUDA-safe multitasking.
     extract_verbs = [
         ("gextract", _first_arg_or_expr),
         ("gextract_matrix", _first_arg_or_expr),
+        ("gextract_to_npy", _first_arg_or_expr),
         ("gscreen", _first_arg_or_expr),
     ]
     for name, extractor in extract_verbs:
@@ -290,6 +373,9 @@ def install(pm: Any) -> Any:
         ("gcor", _all_pos_args),
         ("gdist", _even_pos_args),
         ("gbins_summary", _gbins_args),
+        ("gbins_quantiles", _gbins_args),
+        ("gpartition", _first_arg_or_expr),
+        ("gsample", _first_arg_or_expr),
     ]
     for name, extractor in summary_verbs:
         if hasattr(summary, name):
@@ -297,6 +383,28 @@ def install(pm: Any) -> Any:
             setattr(summary, name, wrapped)
             if hasattr(pm, name):
                 setattr(pm, name, wrapped)
+
+    try:
+        from pymisha import lookup as pm_lookup
+    except ImportError:
+        pm_lookup = None
+
+    if pm_lookup is not None and hasattr(pm_lookup, "glookup"):
+        wrapped_lu = _wrap_query_fn(pm, pm_lookup.glookup, _glookup_expr_args)
+        pm_lookup.glookup = wrapped_lu
+        if hasattr(pm, "glookup"):
+            pm.glookup = wrapped_lu
+
+    try:
+        from pymisha import tracks as pm_tracks
+    except ImportError:
+        pm_tracks = None
+
+    if pm_tracks is not None and hasattr(pm_tracks, "gtrack_create"):
+        wrapped_tc = _wrap_query_fn(pm, pm_tracks.gtrack_create, _gtrack_create_expr_arg)
+        pm_tracks.gtrack_create = wrapped_tc
+        if hasattr(pm, "gtrack_create"):
+            pm.gtrack_create = wrapped_tc
 
     # Hook pymisha.variants if present (pymisha >= 0.20)
     try:

@@ -1,6 +1,6 @@
 # `pymisha_nn` User Guide
 
-How to run PyTorch CNNs (`CutHeadV4`, `Cherimoya`, or your own DNA / multi-track `nn.Module`) **live on GPU inside `pymisha`** — usable directly in `gextract`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, and `gextract_variants`.
+How to run PyTorch CNNs (`CutHeadV4`, `Cherimoya`, or your own DNA / multi-track `nn.Module`) **live on GPU inside `pymisha`** — usable directly in `gextract`, `gextract_torch`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `glookup`, `gpartition`, `gextract_variants`, and `device="cuda"` verbs (verified on `pymisha 0.14–0.30.2`).
 
 ---
 
@@ -45,7 +45,7 @@ pmnn.install(pm)   # hooks pymisha vtrack + variant dispatch (idempotent)
 
 1. **Install the hook once:** `pmnn.install(pm)` (also called automatically by `gvtrack_create_*`).
 2. **Register your CNN as virtual track(s):** e.g. `pmnn.gvtrack_create_cuthead("klf5", ckpt_path, heads=(...))`.
-3. **Query it like any normal misha track:** pass the vtrack names to `pm.gextract`, `pm.gscreen`, `pm.gcor`, `pm.gsummary`, `pm.gquantiles`, `pm.gdist`, or `pm.gextract_variants`.
+3. **Query it like any normal misha track:** pass the vtrack names to `pm.gextract`, `pm.gextract_torch`, `pm.gscreen`, `pm.gcor`, `pm.gsummary`, `pm.gquantiles`, `pm.gdist`, `pm.glookup`, `pm.gpartition`, or `pm.gextract_variants` (including `device="cuda"` on `pymisha >= 0.30`).
 
 When you register multiple heads from the same model (e.g., `klf5_log1p_count`, `klf5_G`, `klf5_P_motif`, `klf5_O`, `klf5_A`) and ask for several of them in **one** `pm.gextract([...], ...)` call, `pymisha_nn` runs **a single shared GPU forward pass** covering **only the heads referenced in that query** (so querying `klf5_G` alone never pays for unused heads like 2D physics), and releases the chunk cache automatically as soon as the query returns.
 
@@ -310,7 +310,7 @@ ism_df = pm.gextract_variants("klf5_g", intervals=summit_iv, iterator=summit_iv)
 
 ### Recipe 6: Materialize Predictions as On-Disk `pymisha` Tracks (`gtrack_create_from_model`)
 
-`pymisha`'s native `gtrack_create` only accepts C++ vtracks. Use `pmnn.gtrack_create_from_model` to write one or multiple model heads onto disk in **one shared GPU pass**. For dense tracks (`sparse=False`) on `pymisha >= 0.25` with `pyarrow`, it streams one chromosome at a time to temporary Parquet shards (`O(1-chrom)` peak RAM), imports all columns atomically to temporary track names, and swaps them into place — existing destination tracks are never deleted until GPU inference and import succeed:
+`pymisha`'s CPU `gtrack_create` only accepts C++ vtracks (note: on `pymisha >= 0.30`, single-head `pm.gtrack_create(..., device="cuda")` also works for model vtracks). For **multi-head** materialization in **one shared GPU pass** with automatic provenance attributes and cross-DB overwrite protection, use `pmnn.gtrack_create_from_model`. On `pymisha >= 0.28`, dense `defval=nan` tracks whose chromosomes fit within `max_rows_per_shard` are written directly via `pm.gtrack_writer` (zero Parquet/PyArrow temp files, atomic swap + fsync); larger chromosomes or custom `defval` fall back to row-budgeted Parquet streaming (`O(max_rows_per_shard)` peak RAM) or dense/sparse staging — existing destination tracks are never deleted until GPU inference and staging succeed:
 
 ```python
 # Tip: write derived tracks to a project-local trackdb or dataset rather than cluttering ~/mm10!
@@ -332,6 +332,36 @@ pmnn.gtrack_create_from_model(
 
 ---
 
+### Recipe 7: `pymisha 0.30+` GPU Tensors (`gextract_torch`), `device="cuda"`, & FASTA-Only Genomes
+
+On `pymisha >= 0.30` (installed in `seqtfun031`), `pymisha_nn` also hooks `pymisha._gpu.Resident.vtrack` and `gextract_torch`:
+
+```python
+# 1. Return CUDA tensors directly (1 shared forward pass for klf5 heads + GPU-resident observed track)
+out = pm.gextract_torch(
+    ["klf5_G", "klf5_O", "obs_klf5"],
+    intervals=locus,
+    iterator=20,
+    colnames=["G", "O", "obs"],
+    device="cuda",
+)
+# out["G"], out["O"], out["obs"] are float64 CUDA tensors
+
+# 2. Mix live neural vtracks with GPU-resident physical tracks in device="cuda" verbs
+r = float(pm.gcor("klf5_log1p_count", "obs_klf5", intervals=peaks, iterator=peaks, device="cuda")[0])
+hits = pm.gscreen("klf5_G > 0.2 & obs_klf5 > 5", intervals=locus, iterator=20, device="cuda")
+
+# 3. Score a sequence model on ANY indexed FASTA (.fa + .fai) without building a misha DB
+pm.gsetroot("/path/to/custom_genome.fa")
+with pm.gwith_vtracks():
+    pmnn.gvtrack_create_cuthead("fa_klf5", ckpt, heads="G", device="cuda", tiled="stitch", stitch_stride=500)
+    fa_df = pm.gextract("fa_klf5", intervals=pm.gintervals("contig1", 0, 50_000), iterator=20)
+```
+
+> **Tip:** Call `pm.gpu_clear()` after heavy `device="cuda"` / `gextract_torch` runs to free GPU-cached physical tracks and genome sequence buffers if VRAM is tight.
+
+---
+
 ## 5. Quick Gotchas & Tips
 
 - **Always pass `iterator=` explicitly** when an expression contains only model vtracks (e.g. `iterator=peaks` or `iterator=20`), because a model vtrack has no native on-disk bin size.
@@ -339,6 +369,6 @@ pmnn.gtrack_create_from_model(
 - **Keep `gextract` row order aligned:** just like standard `pymisha`, call `.sort_values("intervalID").drop(columns="intervalID")` when matching rows back to an unsorted peaks DataFrame.
 - **Raise `max_data_size` for large 1 bp extractions:** e.g. `pm.CONFIG["max_data_size"] = 100_000_000` when pulling >1M rows in one `gextract` call (or iterate chromosome-by-chromosome).
 - **`pm.gquantiles` / `pm.gcor` return shapes:** pass `percentiles=` (never `probs=`); `gquantiles` returns a `pandas.Series` (index with `.iloc[0]`) and `gcor` returns a 1D NumPy array (extract scalar with `float(cor[0])`).
-- **Standard vtrack helpers & validation:** `pm.gvtrack_ls()`, `pm.gvtrack_info("klf5_G")`, `pm.gvtrack_iterator("klf5_G", sshift=-100, eshift=100)`, `pm.gvtrack_rm("klf5_G")`, `pm.gvtrack_clear()` all work, and vtrack names follow `pymisha`'s identifier/clash validation (existing tracks and interval sets cannot be shadowed). `pm.gvtrack_filter(...)` is not supported on model vtracks and raises `NotImplementedError`. Call `pmnn.clear_model_cache()` if you ever swap model weights in-place.
+- **Standard vtrack helpers & validation:** `pm.gvtrack_ls()`, `pm.gvtrack_info("klf5_G")`, `pm.gvtrack_iterator("klf5_G", sshift=-100, eshift=100)`, `pm.gvtrack_rm("klf5_G")`, `pm.gvtrack_clear()`, and `pm.gwith_vtracks()` (on `pymisha >= 0.28`) all work, and vtrack names follow `pymisha`'s identifier/clash validation (existing tracks and interval sets cannot be shadowed). `pm.gvtrack_filter(...)` is not supported on model vtracks and raises `NotImplementedError`. Call `pmnn.clear_model_cache()` if you ever swap model weights in-place.
 - **First-call warmup:** Expect ~8–10 s once per session for `CheriBlock` Triton JIT compilation; all subsequent calls run at full GPU speed (`~2–4 Mb/s` stitched, `~4,200 loci/s` on peaks).
 - **Check GPU stats anytime:** `runner.n_forward_passes`, `runner.n_windows_scored`, `runner.n_tiles_scored`, `runner.n_stitch_spans` (reset with `runner.reset_stats()`).

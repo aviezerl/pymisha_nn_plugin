@@ -791,7 +791,7 @@ def test_cherimoya_multigroup_signal_groups_mapping(device: str):
     np.testing.assert_allclose(cnt_sum, np.expm1(o0["count"]), rtol=1e-5, atol=1e-4)
     # Channel 1 had higher logits (+0.5) than channel 0, so it must carry >50% of the mass
     assert float(o1["profile_prob"][0].sum()) > float(o0["profile_prob"][0].sum())
-    assert pmnn.__version__ == "0.2.1"
+    assert pmnn.__version__ == "0.3.0"
 
 
 def test_gtrack_create_from_model_multihead(device: str):
@@ -865,8 +865,10 @@ def test_gtrack_create_from_model_multihead(device: str):
         after = pm.gextract("pred.h0", intervals=scope, iterator=20, colnames=["t0"], progress=False)
         np.testing.assert_allclose(after["t0"].to_numpy(), cmp["t0"].to_numpy(), rtol=1e-6, atol=1e-6)
 
-        # Rollback safety: if the 2nd destination gtrack_mv fails mid-swap, BOTH original
-        # pred.h0 and pred.h1 must be restored intact with no leftover temp/backup tracks!
+        # Rollback safety: if the 2nd destination gtrack_mv fails mid-swap (staged Parquet/fallback path),
+        # BOTH original pred.h0 and pred.h1 must be restored intact with no leftover temp/backup tracks!
+        from unittest.mock import patch
+
         orig_mv = pm.gtrack_mv
 
         def _failing_second_dest_mv(src: str, dest: str) -> None:
@@ -877,13 +879,14 @@ def test_gtrack_create_from_model_multihead(device: str):
         pm.gtrack_mv = _failing_second_dest_mv
         raised_swap = False
         try:
-            pmnn.gtrack_create_from_model(
-                {"pred.h0": "m_h1", "pred.h1": "m_h0"},  # deliberately swapped heads
-                description="should roll back cleanly",
-                intervals=scope,
-                binsize=20,
-                overwrite=True,
-            )
+            with patch("pymisha_nn.materialize._has_gtrack_writer", return_value=False):
+                pmnn.gtrack_create_from_model(
+                    {"pred.h0": "m_h1", "pred.h1": "m_h0"},  # deliberately swapped heads
+                    description="should roll back cleanly",
+                    intervals=scope,
+                    binsize=20,
+                    overwrite=True,
+                )
         except RuntimeError:
             raised_swap = True
         finally:
@@ -991,6 +994,7 @@ def test_materialize_safety_rollback_and_cross_db(device: str):
             attrs={"tag": "dense_orig"},
         )
         with (
+            patch("pymisha_nn.materialize._has_gtrack_writer", return_value=False),
             patch("pymisha_nn.materialize._has_parquet_streaming", return_value=False),
             patch.object(pm, "gtrack_create_dense", side_effect=OSError("simulated dense write error")),
         ):
@@ -1889,3 +1893,314 @@ def test_hotpath_chrom_sizes_no_gdb_info_reread(device: str):
     with patch.object(pm, "gdb_info", side_effect=AssertionError("gdb_info should not be called on cache hit")):
         v1 = float(pm.gextract("hp_vt", intervals=iv, iterator=iv, progress=False).iloc[0, 3])
     np.testing.assert_allclose(v1, v0)
+
+
+_PM030_SHADOW_TEST_GLOBAL = 999.0
+
+
+def test_pymisha_030_gpu_verbs_and_gextract_torch(device: str):
+    """Verify pymisha >= 0.30 gextract_torch and device=... verbs work natively with model vtracks."""
+    if not hasattr(pm, "gextract_torch"):
+        pytest.skip("gextract_torch requires pymisha >= 0.29")
+
+    import inspect
+
+    if "device" not in inspect.signature(pm.gsummary).parameters:
+        pytest.skip("device= on summary/screen/cor verbs requires pymisha >= 0.30")
+
+    from pymisha_nn.engine import _SHARED_CACHE
+
+    model = ToySeqCNN()
+    runner = pmnn.gvtrack_create_model(
+        "gpu_m0", model, input_type="seq", window=100, out_window=100,
+        head="h0", reduce="mean", supports_tiled=True, tile_flank=32,
+        tiled="auto", device=device,
+    )
+    pmnn.gvtrack_create_model(
+        "gpu_m1", runner, input_type="seq", window=100, out_window=100,
+        head="h1", reduce="mean", supports_tiled=True, tile_flank=32,
+        tiled="auto", device=device,
+    )
+    # Also register an unused sibling head to verify active-head filtering on gextract_torch
+    pmnn.gvtrack_create_model(
+        "gpu_m2_unused", runner, input_type="seq", window=100, out_window=100,
+        head="h2", reduce="mean", supports_tiled=True, tile_flank=32,
+        tiled="auto", device=device,
+    )
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    scope = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [12_000]})
+
+    # Reference CPU gextract
+    cpu_df = pm.gextract(
+        ["gpu_m0", "gpu_m1", "dense_track"],
+        intervals=scope,
+        iterator=20,
+        colnames=["m0", "m1", "dt"],
+        progress=False,
+    )
+
+    # 1. gextract_torch: shared single forward pass + device tensors + exact parity + cache cleanup
+    runner.reset_stats()
+    torch_res = pm.gextract_torch(
+        ["gpu_m0", "gpu_m1", "dense_track"],
+        intervals=scope,
+        iterator=20,
+        colnames=["m0", "m1", "dt"],
+        device=device,
+    )
+    assert runner.n_forward_passes == 1, f"Expected 1 shared pass in gextract_torch, got {runner.n_forward_passes}"
+    assert len(_SHARED_CACHE) == 0, "Model cache must clear after gextract_torch"
+    assert isinstance(torch_res["m0"], torch.Tensor)
+    assert torch_res["m0"].device.type == torch.device(device).type
+    np.testing.assert_allclose(torch_res["m0"].cpu().numpy(), cpu_df["m0"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(torch_res["m1"].cpu().numpy(), cpu_df["m1"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        torch_res["dt"].cpu().numpy(), cpu_df["dt"].to_numpy(), rtol=1e-5, atol=1e-5, equal_nan=True
+    )
+
+    # 2. gextract(..., device=device)
+    runner.reset_stats()
+    gpu_df = pm.gextract(
+        ["gpu_m0", "gpu_m1", "dense_track"],
+        intervals=scope,
+        iterator=20,
+        colnames=["m0", "m1", "dt"],
+        device=device,
+        progress=False,
+    )
+    assert runner.n_forward_passes == 1
+    assert len(_SHARED_CACHE) == 0
+    np.testing.assert_allclose(gpu_df["m0"].to_numpy(), cpu_df["m0"].to_numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(gpu_df["m1"].to_numpy(), cpu_df["m1"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+    # 3. gsummary, gquantiles, gscreen, gcor, gdist, gpartition, glookup, gextract_matrix on device=
+    summ_cpu = pm.gsummary("gpu_m0", intervals=scope, iterator=20)
+    summ_gpu = pm.gsummary("gpu_m0", intervals=scope, iterator=20, device=device)
+    np.testing.assert_allclose(summ_gpu.to_numpy(), summ_cpu.to_numpy(), rtol=1e-5, atol=1e-5, equal_nan=True)
+
+    q_cpu = pm.gquantiles("gpu_m0", [0.25, 0.5, 0.75], intervals=scope, iterator=20)
+    q_gpu = pm.gquantiles("gpu_m0", [0.25, 0.5, 0.75], intervals=scope, iterator=20, device=device)
+    np.testing.assert_allclose(np.asarray(q_gpu, dtype=float), np.asarray(q_cpu, dtype=float), rtol=1e-5, atol=1e-5)
+
+    med = float(np.asarray(q_gpu, dtype=float).ravel()[1])
+    sc_cpu = pm.gscreen(f"gpu_m0 > {med:.6f}", intervals=scope, iterator=20)
+    sc_gpu = pm.gscreen(f"gpu_m0 > {med:.6f}", intervals=scope, iterator=20, device=device)
+    assert len(sc_gpu) == len(sc_cpu)
+    np.testing.assert_array_equal(sc_gpu["start"].to_numpy(), sc_cpu["start"].to_numpy())
+
+    cor_cpu = pm.gcor("gpu_m0", "np.where(np.isnan(dense_track), 0, dense_track)", intervals=scope, iterator=20)
+    cor_gpu = pm.gcor(
+        "gpu_m0", "np.where(np.isnan(dense_track), 0, dense_track)", intervals=scope, iterator=20, device=device
+    )
+    np.testing.assert_allclose(
+        np.asarray(cor_gpu, dtype=float), np.asarray(cor_cpu, dtype=float), rtol=1e-5, atol=1e-5
+    )
+
+    breaks = [-1e9, med, 1e9]
+    dist_cpu = pm.gdist("gpu_m0", breaks, intervals=scope, iterator=20)
+    dist_gpu = pm.gdist("gpu_m0", breaks, intervals=scope, iterator=20, device=device)
+    np.testing.assert_allclose(dist_gpu, dist_cpu)
+
+    part_cpu = pm.gpartition("gpu_m0", breaks, intervals=scope, iterator=20)
+    part_gpu = pm.gpartition("gpu_m0", breaks, intervals=scope, iterator=20, device=device)
+    assert len(part_gpu) == len(part_cpu)
+
+    lu_cpu = pm.glookup([10.0, 20.0], "gpu_m0", breaks, intervals=scope, iterator=20)
+    lu_gpu = pm.glookup([10.0, 20.0], "gpu_m0", breaks, intervals=scope, iterator=20, device=device)
+    np.testing.assert_allclose(lu_gpu["value"].to_numpy(), lu_cpu["value"].to_numpy())
+
+    mat_cpu = pm.gextract_matrix("gpu_m0", intervals=scope, iterator=20)
+    mat_gpu = pm.gextract_matrix("gpu_m0", intervals=scope, iterator=20, device=device)
+    np.testing.assert_allclose(mat_gpu, mat_cpu, rtol=1e-5, atol=1e-5)
+
+    # 4. gtrack_create(..., device=device) in a temp DB
+    src_db = pm.gdb_info()["path"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_db = os.path.join(tmpdir, "db")
+        shutil.copytree(src_db, tmp_db)
+        pm.gsetroot(tmp_db)
+        pmnn.invalidate_chrom_size_cache()
+        pm.gvtrack_clear()
+        pmnn.gvtrack_create_model(
+            "tc_m0", model, input_type="seq", window=100, out_window=100,
+            head="h0", reduce="mean", supports_tiled=True, tile_flank=32,
+            tiled="auto", device=device,
+        )
+        pm.gtrack_create("gpu_created_m0", "from gpu model", "tc_m0", iterator=1000, device=device)
+        assert pm.gtrack_exists("gpu_created_m0")
+        chk_df = pm.gextract(
+            ["gpu_created_m0", "tc_m0"],
+            intervals=pd.DataFrame({"chrom": [chrom0], "start": [0], "end": [10_000]}),
+            iterator=1000,
+            colnames=["disk", "live"],
+            progress=False,
+        )
+        np.testing.assert_allclose(chk_df["disk"].to_numpy(), chk_df["live"].to_numpy(), rtol=1e-5, atol=1e-5)
+    if hasattr(pm, "gpu_clear"):
+        pm.gpu_clear()
+
+
+def test_pymisha_030_gtrack_writer_and_fasta_gsetroot(device: str):
+    """Verify gtrack_writer native dense path (zero Parquet) and FASTA-only gsetroot inference."""
+    from unittest.mock import patch
+
+    if not hasattr(pm, "gtrack_writer"):
+        pytest.skip("gtrack_writer requires pymisha >= 0.28")
+
+    # 1. Verify gtrack_create_from_model uses gtrack_writer without Parquet or gtrack_create_dense
+    src_db = pm.gdb_info()["path"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_db = os.path.join(tmpdir, "db")
+        shutil.copytree(src_db, tmp_db)
+        pm.gsetroot(tmp_db)
+        pmnn.invalidate_chrom_size_cache()
+        pm.gvtrack_clear()
+
+        chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+        scope = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [10_200]})
+        model = ToySeqCNN()
+        r = pmnn.gvtrack_create_model(
+            "gw_h0", model, window=100, out_window=100, head="h0", reduce="mean", device=device, tiled=False
+        )
+        pmnn.gvtrack_create_model(
+            "gw_h1", r, window=100, out_window=100, head="h1", reduce="mean", device=device, tiled=False
+        )
+
+        with (
+            patch("pymisha_nn.materialize._has_parquet_streaming", return_value=False),
+            patch.object(pm, "gtrack_create_dense", side_effect=AssertionError("should use gtrack_writer")),
+        ):
+            pmnn.gtrack_create_from_model(
+                {"gw.a": "gw_h0", "gw.b": "gw_h1"},
+                intervals=scope,
+                binsize=20,
+                overwrite=True,
+                attrs={"tag": "gw_v1"},
+            )
+
+        assert pm.gtrack_exists("gw.a") and pm.gtrack_exists("gw.b")
+        assert pm.gtrack_attr_get("gw.a", "tag") == "gw_v1"
+        assert pm.gtrack_attr_get("gw.a", "pymisha_nn.head") == "h0"
+        assert pm.gtrack_attr_get("gw.b", "pymisha_nn.head") == "h1"
+
+        cmp_df = pm.gextract(
+            ["gw.a", "gw.b", "gw_h0", "gw_h1"],
+            intervals=scope,
+            iterator=20,
+            colnames=["da", "db", "la", "lb"],
+            progress=False,
+        )
+        np.testing.assert_allclose(cmp_df["da"].to_numpy(), cmp_df["la"].to_numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(cmp_df["db"].to_numpy(), cmp_df["lb"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+        # Rollback on overwrite=True failure inside gtrack_writer leaves original tracks intact
+        with patch.object(pm, "gextract", side_effect=RuntimeError("boom during writer inference")):
+            raised = False
+            try:
+                pmnn.gtrack_create_from_model(
+                    {"gw.a": "gw_h1", "gw.b": "gw_h0"},
+                    intervals=scope,
+                    binsize=20,
+                    overwrite=True,
+                    attrs={"tag": "gw_v2"},
+                )
+            except RuntimeError:
+                raised = True
+            assert raised
+        assert pm.gtrack_attr_get("gw.a", "tag") == "gw_v1"
+        chk_after = pm.gextract("gw.a", intervals=scope, iterator=20, colnames=["da"], progress=False)
+        np.testing.assert_allclose(chk_after["da"].to_numpy(), cmp_df["la"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+        # Publish-time overwrite=False race check inside gtrack_writer
+        orig_gextract = pm.gextract
+
+        def _race_create(*args, **kwargs):
+            out = orig_gextract(*args, **kwargs)
+            if not pm.gtrack_exists("gw_race"):
+                pm.gtrack_create_sparse("gw_race", "concurrent", scope.iloc[:1], values=[42.0])
+            return out
+
+        with patch.object(pm, "gextract", side_effect=_race_create):
+            raised_race = False
+            try:
+                pmnn.gtrack_create_from_model(
+                    "gw_race", "gw_h0", intervals=scope, binsize=20, overwrite=False
+                )
+            except (FileExistsError, ValueError):
+                raised_race = True
+            assert raised_race
+        rv = pm.gextract("gw_race", intervals=scope.iloc[:1], iterator=scope.iloc[:1], colnames=["v"], progress=False)
+        np.testing.assert_allclose(rv["v"].to_numpy(), [42.0])
+
+        # 2. FASTA-only gsetroot (pymisha >= 0.30)
+        if hasattr(pm._shared, "_FASTA"):
+            fa_path = os.path.join(tmpdir, "mini.fa")
+            fai_path = fa_path + ".fai"
+            seq = ("ACGTACGTNN" * 200)  # 2000 bp
+            with open(fa_path, "w") as fh:
+                fh.write(">contig1\n")
+                for i in range(0, len(seq), 80):
+                    fh.write(seq[i : i + 80] + "\n")
+            # Standard .fai: name, length, offset (after '>contig1\n' = 9), line_bases=80, line_width=81
+            with open(fai_path, "w") as fh:
+                fh.write(f"contig1\t{len(seq)}\t9\t80\t81\n")
+
+            pm.gsetroot(fa_path)
+            pm.gvtrack_clear()
+            pmnn.gvtrack_create_model(
+                "fa_m", model, window=100, out_window=100, head="h0", reduce="mean",
+                device=device, tiled=False, variant_reach=2,
+            )
+            fa_iv = pd.DataFrame({"chrom": ["contig1"], "start": [500], "end": [600]})
+            fa_df = pm.gextract("fa_m", intervals=fa_iv, iterator=20, colnames=["v"], progress=False)
+            assert len(fa_df) == 5 and np.all(np.isfinite(fa_df["v"].to_numpy()))
+
+            fa_torch = pm.gextract_torch("fa_m", intervals=fa_iv, iterator=20, colnames=["v"], device=device)
+            np.testing.assert_allclose(fa_torch["v"].cpu().numpy(), fa_df["v"].to_numpy(), rtol=1e-5, atol=1e-5)
+
+            fa_var = pm.gextract_variants(
+                "fa_m",
+                intervals=pd.DataFrame({"chrom": ["contig1"], "start": [500], "end": [501]}),
+                iterator=1,
+            )
+            assert fa_var is not None and len(fa_var) > 0
+
+
+def test_pymisha_030_namespace_and_gwith_vtracks(device: str):
+    """Verify pymisha >= 0.30 _hidden_globals scoping is preserved and gwith_vtracks works."""
+    from pymisha import expr as pm_expr
+
+    if not hasattr(pm_expr, "_is_pymisha_frame") or not hasattr(pm, "gwith_vtracks"):
+        pytest.skip("Requires pymisha >= 0.30 (_is_pymisha_frame and gwith_vtracks)")
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    iv = pd.DataFrame({"chrom": [chrom0], "start": [0], "end": [1000]})
+
+    # Enclosing function defines _PM030_SHADOW_TEST_GLOBAL as a local that inner() does NOT reference:
+    # pymisha 0.30.2 must hide the module global _PM030_SHADOW_TEST_GLOBAL rather than silently reading 999.0.
+    def outer():
+        _PM030_SHADOW_TEST_GLOBAL = 123.0  # noqa: F841
+
+        def inner():
+            return pm.gextract("dense_track * _PM030_SHADOW_TEST_GLOBAL", intervals=iv, iterator=50, progress=False)
+
+        return inner()
+
+    raised = False
+    try:
+        outer()
+    except (ValueError, NameError, pm.error):
+        raised = True
+    assert raised, "pymisha 0.30 _hidden_globals must not be bypassed by pymisha_nn hook!"
+
+    # gwith_vtracks cleanly restores model vtracks on exit
+    pm.gvtrack_clear()
+    with pm.gwith_vtracks():
+        pmnn.gvtrack_create_model(
+            "scoped_m", ToySeqCNN(), window=100, out_window=100, head="h0", device=device, tiled=False
+        )
+        assert "scoped_m" in pm.gvtrack_ls()
+        df = pm.gextract("scoped_m", intervals=iv, iterator=100, colnames=["v"], progress=False)
+        assert len(df) == 10
+    assert "scoped_m" not in pm.gvtrack_ls()

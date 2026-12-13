@@ -24,6 +24,7 @@ import hashlib
 import math
 import os
 import re
+import sys
 import tempfile
 import uuid
 import warnings
@@ -74,6 +75,10 @@ def _ensure_parent_track_dirs(pm: Any, track_name: str) -> None:
             pm.gtrack_create_dirs(parent)
 
 
+def _has_gtrack_writer(pm: Any) -> bool:
+    return hasattr(pm, "gtrack_writer")
+
+
 def _has_parquet_streaming(pm: Any) -> bool:
     if not (hasattr(pm, "gtrack_import_parquet") and hasattr(pm, "gtrack_mv")):
         return False
@@ -82,6 +87,45 @@ def _has_parquet_streaming(pm: Any) -> bool:
         return True
     except ImportError:
         return False
+
+
+def _build_writer_attrs(
+    out_names: Sequence[str], per_track_attrs: Sequence[dict[str, str]]
+) -> dict[str, dict[str, str]]:
+    """Invert per-track attribute dicts into ``gtrack_writer``'s ``{attr: {track: val}}`` form."""
+    by_attr: dict[str, dict[str, str]] = {}
+    for out_name, track_attrs in zip(out_names, per_track_attrs, strict=True):
+        for k, v in track_attrs.items():
+            if v:
+                by_attr.setdefault(k, {})[out_name] = v
+    return by_attr
+
+
+def _canonical_chrom_scopes(
+    pm: Any, scope: pd.DataFrame, binsize: int
+) -> tuple[list[tuple[str, pd.DataFrame]], int]:
+    """Return ``[(chrom, canon_df), ...]`` (one entry per canonical chrom) and max bins/chrom."""
+    if len(scope) == 0:
+        return [], 0
+    canon = scope[["chrom", "start", "end"]].reset_index(drop=True)
+    if hasattr(pm, "gintervals_canonic"):
+        canon_res = pm.gintervals_canonic(canon)
+        if canon_res is None or len(canon_res) == 0:
+            return [], 0
+        canon = canon_res[["chrom", "start", "end"]].reset_index(drop=True)
+    groups: list[tuple[str, pd.DataFrame]] = []
+    max_chrom_bins = 0
+    for chrom, sub in canon.groupby("chrom", sort=False):
+        sub_df = sub[["chrom", "start", "end"]].reset_index(drop=True)
+        s = sub_df["start"].to_numpy(dtype=np.int64)
+        e = sub_df["end"].to_numpy(dtype=np.int64)
+        valid = e > s
+        if not np.any(valid):
+            continue
+        n_bins = int(np.sum((e[valid] + binsize - 1) // binsize - s[valid] // binsize))
+        max_chrom_bins = max(max_chrom_bins, n_bins)
+        groups.append((str(chrom), sub_df))
+    return groups, max_chrom_bins
 
 
 def _resolve_target_root(pm: Any) -> str:
@@ -488,13 +532,80 @@ def gtrack_create_from_model(
     if isinstance(scope, str):
         scope = pm.gintervals_load(scope)
 
+    pm_max = int(pm.CONFIG.get("max_data_size", 10_000_000) or 10_000_000)
+
+    # Path 0: Native per-chromosome atomic gtrack_writer (pymisha >= 0.28, zero Parquet/pyarrow)
+    # Used when defval is NaN (gtrack_writer fills unwritten bins with NaN) and each
+    # chromosome fits comfortably within both max_rows_per_shard and CONFIG['max_data_size'].
+    if not sparse and math.isnan(defval_f) and _has_gtrack_writer(pm):
+        chrom_scopes, max_chrom_bins = _canonical_chrom_scopes(pm, scope, binsize_i)
+        max_bins_per_call = max(
+            1,
+            min(
+                int(max_rows_per_shard) // max(len(vt_list), 1),
+                max(1, pm_max // max(len(vt_list) + 4, 5)),
+            ),
+        )
+        if not chrom_scopes:
+            raise RuntimeError("No intervals were produced while materializing model track(s)")
+        if max_chrom_bins <= max_bins_per_call:
+            writer_attrs = _build_writer_attrs(out_names, per_track_attrs)
+            cm = pm.gtrack_writer(
+                out_names,
+                binsize=binsize_i,
+                description=description,
+                overwrite=overwrite,
+                attrs=writer_attrs,
+            )
+            writer = cm.__enter__()
+            exited = False
+            try:
+                n_written = 0
+                for chrom, canon_iv in chrom_scopes:
+                    res = pm.gextract(
+                        vt_list,
+                        intervals=canon_iv,
+                        iterator=binsize_i,
+                        colnames=colnames,
+                        progress=False,
+                    )
+                    if res is not None and len(res) > 0:
+                        vals = np.column_stack(
+                            [res[col].to_numpy(dtype=np.float32, copy=False) for col in colnames]
+                        )
+                        writer.write(
+                            chrom,
+                            res["start"].to_numpy(dtype=np.int64, copy=False),
+                            res["end"].to_numpy(dtype=np.int64, copy=False),
+                            vals,
+                        )
+                        n_written += len(res)
+                if n_written == 0:
+                    raise RuntimeError(
+                        "No intervals were produced while materializing model track(s)"
+                    )
+                with _db_publish_lock(target_root):
+                    _check_destinations(
+                        pm,
+                        out_names,
+                        overwrite=overwrite,
+                        target_root=target_root,
+                        phase="publish",
+                    )
+                    exited = True
+                    cm.__exit__(None, None, None)
+            except BaseException:
+                if not exited:
+                    cm.__exit__(*sys.exc_info())
+                raise
+            return out_names
+
     token = f"pmnn_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}_"
     tmp_tracks = [f"{token}{col}" for col in colnames]
 
     # Path A: Row-budgeted streaming Parquet import for dense tracks (pymisha >= 0.25 + pyarrow)
     if not sparse and _has_parquet_streaming(pm):
         # Respect both max_rows_per_shard and pymisha's max_data_size cap per gextract call.
-        pm_max = int(pm.CONFIG.get("max_data_size", 10_000_000) or 10_000_000)
         max_bins_per_chunk = max(
             1,
             min(

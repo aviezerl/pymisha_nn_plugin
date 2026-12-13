@@ -2,15 +2,16 @@
 
 A lightweight, zero-fork PyTorch plugin that exposes **any PyTorch `nn.Module` or callable** — DNA sequence-to-function CNNs or multi-track genomic CNNs — as live GPU/CPU virtual tracks inside [`pymisha`](https://github.com/tanaylab/pymisha).
 
-Model predictions can be queried directly inside standard `pymisha` verbs (`gextract`, `gextract_matrix`, `gextract_windows`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `gextract_variants`), combined in expressions with on-disk genomic tracks, or materialized to disk in a single shared GPU pass.
+Model predictions can be queried directly inside standard `pymisha` verbs (`gextract`, `gextract_torch`, `gextract_matrix`, `gextract_windows`, `gextract_to_npy`, `gscreen`, `gcor`, `gsummary`, `gquantiles`, `gdist`, `glookup`, `gpartition`, `gsample`, `gextract_variants`, and `gtrack_create(..., device=...)`), combined in expressions with on-disk genomic tracks (on CPU or GPU via `device="cuda"`), or materialized to disk in a single shared GPU pass.
 
 ## Key Features
 
 - **Model-agnostic core:** Wrap any PyTorch `nn.Module` or callable taking `(B, 4, L)` one-hot DNA (`A, C, G, T`; `N` and chromosome overhangs zero-padded) or `(B, C, L_bins)` multi-track tensors, returning a tensor, tuple, or dict of heads.
-- **Multi-head shared GPU passes:** Register multiple heads from the same `ModelRunner` and query them together in one `gextract([...])` call — the engine runs one shared forward pass for only the heads referenced in that query, then releases cached chunk buffers on exit.
+- **Multi-head shared GPU passes:** Register multiple heads from the same `ModelRunner` and query them together in one `gextract([...])` or `gextract_torch([...])` call — the engine runs one shared forward pass for only the heads referenced in that query, then releases cached chunk buffers on exit.
+- **Native `pymisha 0.30+` GPU & FASTA integration:** Works inside `pm.gextract_torch()` and `device="cuda"` / `device="cpu"` verbs (returning device tensors alongside GPU-resident physical tracks), supports `pm.gwith_vtracks()`, and runs sequence models directly on indexed FASTA files opened with `pm.gsetroot("genome.fa")`.
 - **Three evaluation modes:** Exact centered windows (`tiled=False`), contiguous large-tile scanning for shift-equivariant CNNs (`tiled="auto"` / `True`), and chromosome-origin strided window stitching (`tiled="stitch"`) for models with fixed-window normalization (e.g., LayerNorm or global pooling).
 - **Live variant scoring & ISM:** Works directly with `pm.gextract_variants()` (explicit SNP tables or saturation mutagenesis), deduplicating shared reference windows and locking `ref`/`alt` to identical window evaluation.
-- **Atomic track materialization:** `gtrack_create_from_model()` writes single or multi-head predictions to dense (row-budgeted Parquet streaming) or sparse `pymisha` tracks with temp-name staging, rollback on failure, and cross-database overwrite protection.
+- **Atomic track materialization:** `gtrack_create_from_model()` writes single or multi-head predictions to dense tracks (using `pymisha >= 0.28`'s native `gtrack_writer` when chromosomes fit in memory, or row-budgeted Parquet streaming otherwise) or sparse tracks, with atomic staging, rollback on failure, and cross-database overwrite protection.
 - **Zero-fork installation:** Does not modify your installed `pymisha` package or genome database.
 
 ---
@@ -29,7 +30,7 @@ cd pymisha_nn_plugin
 pip install -e .
 ```
 
-Requires Python `>=3.10`, `torch`, `numpy`, `pandas`, and `pymisha>=0.14,<0.30` (optional `pyarrow` enables streaming Parquet dense track materialization).
+Requires Python `>=3.10`, `torch`, `numpy`, `pandas`, and `pymisha>=0.14,<1.0` (verified on `pymisha 0.14–0.30.2`; optional `pyarrow` enables row-budgeted Parquet fallback for multi-hundred-million-bin chromosomes).
 
 ---
 
@@ -110,11 +111,36 @@ df = (
     .drop(columns="intervalID")
 )
 
-# Standard pymisha verbs work seamlessly on live model virtual tracks
+# Standard pymisha verbs work seamlessly on live model virtual tracks (CPU or device="cuda" on pymisha >= 0.30)
 r = float(pm.gcor("cnn_count", "np.where(np.isnan(obs_signal), 0, obs_signal)",
                   intervals=peaks, iterator=peaks)[0])
 q99 = float(pm.gquantiles("cnn_profile", percentiles=0.99, intervals=peaks, iterator=20).iloc[0])
 hits = pm.gscreen(f"cnn_profile > {q99:g}", intervals=peaks, iterator=20)
+```
+
+### 2. Native GPU tensors (`gextract_torch`) & FASTA-only genomes (`pymisha >= 0.30`)
+
+On `pymisha >= 0.30`, model virtual tracks integrate directly with `pm.gextract_torch()` and `device="cuda"` across query verbs (`gextract`, `gscreen`, `gsummary`, `gquantiles`, `gdist`, `gcor`, `glookup`, `gpartition`, `gextract_matrix`, `gextract_windows`, `gtrack_create`), and sequence models can also run directly on a plain indexed FASTA without building a track DB:
+
+```python
+# Pull model predictions + GPU-resident physical tracks as CUDA tensors in one shared forward pass
+t = pm.gextract_torch(
+    ["cnn_profile", "cnn_count", "obs_signal"],
+    intervals=peaks,
+    iterator=20,
+    colnames=["prof", "cnt", "obs"],
+    device="cuda",
+)
+# t["prof"], t["cnt"], t["obs"] are torch.Tensor objects on CUDA
+
+# Or run any verb on GPU with device="cuda" (including gcor / gscreen / gtrack_create)
+r_gpu = float(pm.gcor("cnn_count", "obs_signal", intervals=peaks, iterator=peaks, device="cuda")[0])
+
+# FASTA-only inference (requires genome.fa + genome.fa.fai; no track DB needed)
+pm.gsetroot("/path/to/genome.fa")
+with pm.gwith_vtracks():
+    pmnn.gvtrack_create_model("fa_cnn", model, window=2048, head="profile", device="cuda")
+    df = pm.gextract("fa_cnn", intervals=pm.gintervals("chr1", 10_000, 20_000), iterator=20)
 ```
 
 > **Tip:** Always pass `iterator=` explicitly when an expression contains only model virtual tracks (since a virtual model has no native on-disk bin size). Standard `pm.gvtrack_iterator(name, sshift=..., eshift=..., dim=1|2)` works for shifting windows and projecting 1D model tracks onto axes of 2D interval queries.
@@ -231,7 +257,7 @@ pmnn.gtrack_create_from_model(
 )
 ```
 
-Outputs and attributes are staged under temporary track names and published atomically with rollback on error; cross-database overwrites (e.g., overwriting a parent genome track when writing to a separate `userpath` project DB) are refused upfront.
+On `pymisha >= 0.28`, dense tracks with `defval=nan` whose chromosomes fit within `max_rows_per_shard` are written directly via `pm.gtrack_writer` (zero temporary Parquet files and no `pyarrow` required); larger chromosomes or custom `defval` fall back to row-budgeted Parquet streaming or dense/sparse staging. In all paths, outputs and attributes are staged atomically with rollback on error, and cross-database overwrites (e.g., overwriting a parent genome track when writing to a separate `userpath` project DB) are refused upfront.
 
 ---
 

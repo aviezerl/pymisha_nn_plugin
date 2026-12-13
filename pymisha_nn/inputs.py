@@ -40,7 +40,8 @@ _CHROM_SIZE_CACHE: tuple[str, dict[str, int]] | None = None
 
 
 def _fast_groot_key(pm: Any) -> str:
-    """Return active genome root string without triggering disk I/O when possible."""
+    """Return active genome root key (including FASTA and DB generation counter)
+    without triggering disk I/O when possible."""
     shared = getattr(pm, "_shared", None)
     if shared is None:
         try:
@@ -50,13 +51,15 @@ def _fast_groot_key(pm: Any) -> str:
     if shared is not None:
         groot = getattr(shared, "_GROOT", None)
         if groot is not None:
-            return str(groot)
+            fasta = getattr(shared, "_FASTA", None) or ""
+            db_gen = getattr(shared, "_DB_GEN", 0)
+            return f"{groot}|{fasta}|{db_gen}"
     info = pm.gdb_info()
     return str(info.get("path", "")) if isinstance(info, dict) else str(info)
 
 
 def get_db_cache_key(pm: Any) -> tuple[str, str, tuple[str, ...]]:
-    """Return an in-memory DB identity key ``(groot, uroot, datasets)`` for query caches."""
+    """Return an in-memory DB identity key ``(groot_key, uroot, datasets)`` for query caches."""
     shared = getattr(pm, "_shared", None)
     if shared is None:
         try:
@@ -64,7 +67,9 @@ def get_db_cache_key(pm: Any) -> tuple[str, str, tuple[str, ...]]:
         except Exception:
             shared = None
     if shared is not None and getattr(shared, "_GROOT", None) is not None:
-        groot = str(shared._GROOT)
+        fasta = getattr(shared, "_FASTA", None) or ""
+        db_gen = getattr(shared, "_DB_GEN", 0)
+        groot = f"{shared._GROOT}|{fasta}|{db_gen}"
         uroot = str(getattr(shared, "_UROOT", "") or "")
         datasets = tuple(str(d) for d in (getattr(shared, "_GDATASETS", None) or ()))
         return (groot, uroot, datasets)
