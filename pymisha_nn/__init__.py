@@ -1,4 +1,4 @@
-"""pymisha_nn: Live GPU PyTorch CNN virtual tracks and tiled genome scanners for pymisha."""
+"""pymisha_nn: PyTorch CNN model sources and helpers for pymisha virtual tracks."""
 
 from .adapters import (
     CherimoyaRunner,
@@ -9,7 +9,7 @@ from .adapters import (
     gvtrack_create_cuthead,
     gvtrack_create_model,
 )
-from .engine import ModelRunner, clear_model_cache
+from .engine import ModelRunner
 from .hook import install
 from .inputs import (
     encode_sequences_to_onehot,
@@ -31,7 +31,6 @@ __all__ = [
     "gvtrack_create_cuthead",
     "gvtrack_create_cherimoya",
     "gtrack_create_from_model",
-    "clear_model_cache",
     "encode_sequences_to_onehot",
     "extract_seq_windows_onehot",
     "extract_seq_tile_onehot",

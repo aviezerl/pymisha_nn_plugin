@@ -70,36 +70,7 @@ def run_suite(*, unit_only: bool = False) -> int:
     _log_environment()
 
     unit_tests = [
-        t_unit.test_seq_cnn_parity_and_shared_cache,
-        t_unit.test_boundary_zero_padding,
-        t_unit.test_rc_average_and_swap_pairs,
-        t_unit.test_gvtrack_iterator_shifts,
-        t_unit.test_tiled_vs_window_exact_parity,
-        t_unit.test_stitched_window_crop_and_linear_exact_parity,
-        t_unit.test_stitched_chunk_invariance_across_chrom_boundaries,
-        t_unit.test_track_input_cnn_parity,
-        t_unit.test_all_pymisha_verbs,
-        t_unit.test_user_python_vars_in_expressions_after_install,
-        t_unit.test_gextract_variants_explicit_and_ism,
-        t_unit.test_active_head_filtering_cache_cleanup_and_multitasking,
-        t_unit.test_validation_and_gvtrack_filter_rejection,
-        t_unit.test_cherimoya_multigroup_signal_groups_mapping,
-        t_unit.test_gtrack_create_from_model_multihead,
-        # Review regression & invariance tests
-        t_unit.test_materialize_safety_rollback_and_cross_db,
-        t_unit.test_column_independence_and_invariance_matrix,
-        t_unit.test_cherimoya_rc_strand_swap_and_safe_checkpoint,
-        t_unit.test_reduction_edge_cases,
-        t_unit.test_odd_output_linear_stitch_and_nonunit_bins,
-        t_unit.test_reused_track_runner_geometry_and_valid_conv_tiling,
-        t_unit.test_registration_validation_and_atomic_multihead,
-        t_unit.test_variants_import_order_and_exact_default_reach,
-        t_unit.test_collapsed_shifted_intervals_and_2d_dim_projection,
-        t_unit.test_synthetic_cuthead_v4_contracts,
-        t_unit.test_hotpath_chrom_sizes_no_gdb_info_reread,
-        t_unit.test_pymisha_030_gpu_verbs_and_gextract_torch,
-        t_unit.test_pymisha_030_gtrack_writer_and_fasta_gsetroot,
-        t_unit.test_pymisha_030_namespace_and_gwith_vtracks,
+        fn for name, fn in vars(t_unit).items() if name.startswith("test_") and callable(fn)
     ]
 
     passed = 0
@@ -110,9 +81,7 @@ def run_suite(*, unit_only: bool = False) -> int:
     for fn in unit_tests:
         pm.gdb_init_examples()
         pm.gvtrack_clear()
-        pmnn.clear_model_cache()
         pmnn.invalidate_chrom_size_cache()
-        pmnn.install(pm)
         t0 = time.perf_counter()
         try:
             fn(dev)
@@ -133,7 +102,6 @@ def run_suite(*, unit_only: bool = False) -> int:
                 raise
         finally:
             pm.gvtrack_clear()
-            pmnn.clear_model_cache()
 
     if not unit_only:
         import test_cuthead_mm10 as t_mm10
@@ -147,7 +115,6 @@ def run_suite(*, unit_only: bool = False) -> int:
             pm.CONFIG["multitasking"] = False
             pm.CONFIG["max_data_size"] = 50_000_000
             pmnn.invalidate_chrom_size_cache()
-            pmnn.install(pm)
             peaks = t_mm10._load_klf5_test_peaks()
 
             mm10_tests = [
@@ -182,7 +149,6 @@ def run_suite(*, unit_only: bool = False) -> int:
                         raise
                 finally:
                     pm.gvtrack_clear()
-                    pmnn.clear_model_cache()
 
     print(
         f"\n================ SUMMARY: {passed} passed, {skipped} skipped, {failed} failed ================"

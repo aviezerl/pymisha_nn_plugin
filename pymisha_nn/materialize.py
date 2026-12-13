@@ -33,6 +33,8 @@ from typing import Any, Iterator, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from .engine import ModelRunner
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover (Windows)
@@ -235,22 +237,18 @@ def _build_provenance_attrs(
         elif target_root:
             prov["pymisha_nn.db"] = target_root
 
-        cfg = _shared._VTRACKS.get(vt_name)
-        if cfg is not None and cfg.get("kind") == "model":
-            prov["pymisha_nn.head"] = str(cfg.get("head", ""))
-            red = cfg.get("reduce", "mean")
-            prov["pymisha_nn.reduce"] = red if isinstance(red, str) else getattr(red, "__name__", "callable")
-            prov["pymisha_nn.reduce_scope"] = str(cfg.get("reduce_scope", "interval"))
-            prov["pymisha_nn.tiled"] = str(cfg.get("tiled", "auto"))
-            if cfg.get("stitch_stride") is not None:
-                prov["pymisha_nn.stitch_stride"] = str(cfg["stitch_stride"])
-                prov["pymisha_nn.stitch_blend"] = str(cfg.get("stitch_blend", "auto"))
-            runner = cfg.get("runner")
-            if runner is not None:
-                prov["pymisha_nn.runner"] = type(runner).__name__
-                ckpt = getattr(runner, "checkpoint_path", None)
-                if ckpt:
-                    prov["pymisha_nn.checkpoint"] = str(ckpt)
+        info = pm.gvtrack_info(vt_name)
+        src = info.get("src")
+        runner = getattr(src, "runner", src)   # a function source made by gvtrack_create_model
+        if isinstance(runner, ModelRunner):
+            prov["pymisha_nn.head"] = str(info.get("head_name") or getattr(src, "head", ""))
+            prov["pymisha_nn.func"] = str(info.get("func") or "avg")
+            if info.get("stride") is not None:
+                prov["pymisha_nn.stride"] = str(info["stride"])
+            prov["pymisha_nn.runner"] = type(runner).__name__
+            ckpt = getattr(runner, "checkpoint_path", None)
+            if ckpt:
+                prov["pymisha_nn.checkpoint"] = str(ckpt)
     except Exception:
         pass
     merged = {k: v for k, v in prov.items() if v}
