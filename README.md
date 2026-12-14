@@ -32,7 +32,7 @@ cd pymisha_nn_plugin
 pip install -e .
 ```
 
-Requires Python `>=3.10`, `torch`, `numpy`, `pandas`, and the first `pymisha` release after 0.30.2 (the one with model virtual tracks); optional `pyarrow` enables row-budgeted Parquet staging in `gtrack_create_from_model`.
+Requires Python `>=3.10`, `torch`, `numpy`, `pandas`, and `pymisha>=0.31.0` (model virtual tracks); optional `pyarrow` enables row-budgeted Parquet staging in `gtrack_create_from_model`.
 
 ---
 
