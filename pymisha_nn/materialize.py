@@ -241,7 +241,7 @@ def _build_provenance_attrs(
         src = info.get("src")
         runner = getattr(src, "runner", src)   # a function source made by gvtrack_create_model
         if isinstance(runner, ModelRunner):
-            prov["pymisha_nn.head"] = str(info.get("head_name") or getattr(src, "head", ""))
+            prov["pymisha_nn.head"] = str(info.get("head_name") or info.get("head") or getattr(src, "head", ""))
             prov["pymisha_nn.func"] = str(info.get("func") or "avg")
             if info.get("stride") is not None:
                 prov["pymisha_nn.stride"] = str(info["stride"])

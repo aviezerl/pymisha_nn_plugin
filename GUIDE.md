@@ -284,7 +284,7 @@ pm.gvtrack_create("g_ko", runner, head="G", edits=ko)
 pm.gextract(["g", "g_ko", "g_ko - g"], intervals=peaks, iterator=peaks)
 ```
 
-Only the windows that reach an edit are scored again. Edits apply to profile heads (model sources); `pymisha` refuses them for heads with one value per window (function sources).
+Only the windows that reach an edit are scored again. A head with one value per window takes the same table through the helper: `pmnn.gvtrack_create_model("g_count_ko", runner, head="count", edits=ko)` (its window centred on each interval is read with the edits; not for track-input models, and not cached).
 
 ---
 

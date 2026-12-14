@@ -30,6 +30,7 @@ import warnings
 from typing import Any, Callable, Sequence
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -1001,11 +1002,15 @@ class _WindowFunction:
         head: str,
         tracks: Sequence[str] | None = None,
         fill_nan: float = 0.0,
+        widen: tuple[int, int] = (0, 0),
     ) -> None:
         self.runner = runner
         self.head = head
         self.tracks = None if tracks is None else list(tracks)
         self.fill_nan = float(fill_nan)
+        # (left, right) bp the intervals were widened by (sshift/eshift) so that pymisha passes
+        # the edits that meet the whole window; undone before the window is placed.
+        self.widen = widen
 
     def windows(self, chroms: np.ndarray, starts: np.ndarray, chrom_sizes: dict[str, int]) -> np.ndarray:
         import pymisha as pm
@@ -1018,19 +1023,28 @@ class _WindowFunction:
             binsize=self.runner.in_bin_size, fill_nan=self.fill_nan, chrom_sizes=chrom_sizes,
         )
 
-    def __call__(self, intervals: Any) -> np.ndarray:
+    def __call__(self, intervals: Any, edits: Any = None, anchor: str | None = "center") -> np.ndarray:
         import pymisha as pm
 
         r = self.runner
         chroms = intervals["chrom"].astype(str).to_numpy(dtype=object)
-        s = intervals["start"].to_numpy(dtype=np.int64)
-        e = intervals["end"].to_numpy(dtype=np.int64)
+        s = intervals["start"].to_numpy(dtype=np.int64) + self.widen[0]
+        e = intervals["end"].to_numpy(dtype=np.int64) - self.widen[1]
         win_starts = (s + e) // 2 - r.in_window_bp // 2
         sizes = get_chrom_sizes(pm)
         out = np.empty(len(s), dtype=np.float64)
         for lo in range(0, len(s), r.batch_size):
             hi = lo + r.batch_size
-            x = self.windows(chroms[lo:hi], win_starts[lo:hi], sizes)
+            ed = None if edits is None else edits[(edits["row"] >= lo) & (edits["row"] < hi)]
+            if ed is not None and len(ed):
+                # edits that meet the window (pymisha passes them by row of this call);
+                # anchor=None: the edits already keep the length, so any anchor reads the same
+                ws = win_starts[lo:hi]
+                wins = pd.DataFrame({"chrom": chroms[lo:hi], "start": ws, "end": ws + r.in_window_bp})
+                x = pm.gseq_extract_edited(wins, ed.assign(row=ed["row"] - lo), anchor=anchor or "left",
+                                           onehot=True, pad=True, device="cpu").numpy()
+            else:
+                x = self.windows(chroms[lo:hi], win_starts[lo:hi], sizes)
             v = np.asarray(r.predict_padded(x, [self.head], rc_average=r.rc_average)[self.head])
             if v.ndim != 1:
                 raise ValueError(f"Head {self.head!r} gives {v.ndim - 1}-D output per window, not one value")
@@ -1093,6 +1107,8 @@ def gvtrack_create_model(
     stride: int | None = None,
     sshift: int = 0,
     eshift: int = 0,
+    edits: pd.DataFrame | None = None,
+    anchor: str | None = "center",
 ) -> ModelRunner:
     """Register a head of a PyTorch CNN, a callable or a ``ModelRunner`` as a pymisha
     virtual track, and return the runner (pass it again to register more heads; heads of
@@ -1108,6 +1124,11 @@ def gvtrack_create_model(
     ``reduce`` is the pymisha virtual track function (``mean`` = ``avg``); ``reduce`` and
     ``stride`` apply to profile heads only. ``rc_average``
     and ``batch_size`` belong to the runner (defaults False and 128).
+
+    ``edits`` / ``anchor`` (``pm.gvtrack_create``'s): the head reads the genome with the edits
+    applied, for sequence-input heads only. For a one-value head the function source applies
+    them to its window; its intervals are widened to cover the window so that pymisha passes
+    every edit the window meets.
     """
     import pymisha as pm
 
@@ -1190,12 +1211,20 @@ def gvtrack_create_model(
                 f"Head {head!r} of a track-input model gives a profile; only one value per window "
                 "is supported for input_type='tracks'"
             )
+        if edits is not None:
+            raise ValueError("edits apply to sequence input, not to input_type='tracks'")
         pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head, tracks, fill_nan), sshift=sshift, eshift=eshift)
         runner._has_vtracks = True
         return runner
 
     if _probe_head(runner, head, 4) == 0:
-        pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head), sshift=sshift, eshift=eshift)
+        if edits is None:
+            pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head), sshift=sshift, eshift=eshift)
+        else:
+            h = runner.in_window_bp // 2
+            widen = (h, runner.in_window_bp - h)
+            pm.gvtrack_create(vtrack_name, _WindowFunction(runner, head, widen=widen), sshift=sshift - widen[0],
+                              eshift=eshift + widen[1], edits=edits, anchor=anchor)
         runner._has_vtracks = True
         return runner
 
@@ -1203,7 +1232,8 @@ def gvtrack_create_model(
     if added:
         runner.track_names.append(head)
     try:
-        pm.gvtrack_create(vtrack_name, runner, func=func, sshift=sshift, eshift=eshift, head=head, stride=stride)
+        kw = {} if edits is None else {"edits": edits, "anchor": anchor}
+        pm.gvtrack_create(vtrack_name, runner, func=func, sshift=sshift, eshift=eshift, head=head, stride=stride, **kw)
     except BaseException:
         if added:
             runner.track_names.remove(head)

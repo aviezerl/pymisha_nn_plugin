@@ -361,18 +361,34 @@ def test_knockout_with_edits(device: str):
     ko = pm.gseq_edit_implant(site, "A" * 20)
     pm.gvtrack_create("ko_ref", runner, head="h0")
     pm.gvtrack_create("ko_alt", runner, head="h0", edits=ko)
-    iv = pd.DataFrame({"chrom": chrom0, "start": [5040, 9040], "end": [5060, 9060]})
-    try:
-        res = pm.gextract(["ko_ref", "ko_alt"], intervals=iv, iterator=iv, progress=False)
-    except NotImplementedError:
-        pytest.skip("this pymisha does not read model windows with edits yet")
-    seq = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [5000], "end": [5100]}))[0]
-    x = torch.from_numpy(pmnn.encode_sequences_to_onehot([seq[:40] + "A" * 20 + seq[60:]], 100)).to(device)
-    with torch.inference_mode():
-        want = float(model.to(device)(x)["h0"][0, 40:60].mean().cpu())
+    # a one-value head (function source): its window is centred on the interval, so the
+    # interval at 5090..5110 reads 5050..5150, which meets the edit while the interval does not
+    pmnn.gvtrack_create_model("ko_s_ref", runner, head="scalar")
+    pmnn.gvtrack_create_model("ko_s_alt", runner, head="scalar", edits=ko)
+    iv = pd.DataFrame({"chrom": chrom0, "start": [5040, 9040, 5090], "end": [5060, 9060, 5110]})
+    res = pm.gextract(["ko_ref", "ko_alt", "ko_s_ref", "ko_s_alt"], intervals=iv, iterator=iv, progress=False)
     res = res.sort_values("intervalID")
-    np.testing.assert_allclose(res["ko_alt"].iloc[0], want, rtol=1e-5, atol=1e-5)
+
+    def fwd(start: int, edited: bool) -> dict[str, torch.Tensor]:
+        seq = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [start], "end": [start + 100]}))[0]
+        if edited:
+            lo, hi = max(5040 - start, 0), 5060 - start
+            seq = seq[:lo] + "A" * (hi - lo) + seq[hi:]
+        x = torch.from_numpy(pmnn.encode_sequences_to_onehot([seq], 100)).to(device)
+        with torch.inference_mode():
+            return {k: v.cpu() for k, v in model.to(device)(x).items()}
+
+    # profile head: the grid window 5000..5100 holds the interval, bins 40..60
+    np.testing.assert_allclose(res["ko_ref"].iloc[0], float(fwd(5000, False)["h0"][0, 40:60].mean()), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(res["ko_alt"].iloc[0], float(fwd(5000, True)["h0"][0, 40:60].mean()), rtol=1e-5, atol=1e-5)
+    assert abs(res["ko_alt"].iloc[0] - res["ko_ref"].iloc[0]) > 1e-3
     assert res["ko_alt"].iloc[1] == res["ko_ref"].iloc[1]  # a window that does not touch the edit
+    # one-value head: windows 5000..5100 (row 0) and 5050..5150 (row 2) meet the edit
+    for i, start in ((0, 5000), (2, 5050)):
+        np.testing.assert_allclose(res["ko_s_ref"].iloc[i], float(fwd(start, False)["scalar"][0]), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(res["ko_s_alt"].iloc[i], float(fwd(start, True)["scalar"][0]), rtol=1e-5, atol=1e-5)
+        assert abs(res["ko_s_alt"].iloc[i] - res["ko_s_ref"].iloc[i]) > 1e-4
+    assert res["ko_s_alt"].iloc[1] == res["ko_s_ref"].iloc[1]
 
 
 def test_track_input_cnn_parity(device: str):

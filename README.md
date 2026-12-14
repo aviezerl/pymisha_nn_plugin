@@ -214,7 +214,7 @@ See [GUIDE.md](GUIDE.md) for detailed recipes and adapter-specific documentation
 - `rc_average` and `batch_size` belong to the runner, shared by its virtual tracks.
 - `variant_reach` is gone: pass `variants=`, or `variants=None` for every substitution inside the row itself.
 - `clear_model_cache` is gone. `pymisha` keeps the outputs of a runner that has a `cache_key` (set for runners loaded from a checkpoint path; pass `cache_key=` for a model object) for the session: `pm.gvtrack_cache_clear()` empties it.
-- A profile head can be registered on an edited genome: `pm.gvtrack_create(name, runner, head=..., edits=pm.gseq_edit_shuffle(sites, k=2))` (see GUIDE.md, Recipe 5).
+- A profile head can be registered on an edited genome: `pm.gvtrack_create(name, runner, head=..., edits=pm.gseq_edit_shuffle(sites, k=2, seed=60427))`; for a head with one value per window use `pmnn.gvtrack_create_model(name, runner, head=..., edits=...)` (see GUIDE.md, Recipe 5).
 
 ---
 
