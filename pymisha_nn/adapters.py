@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .engine import ModelRunner
+from .engine import ModelRunner, _file_identity
 from .inputs import extract_seq_windows_onehot, extract_track_windows_tensor, get_chrom_sizes
 
 _CHERIMOYA_HEADS = frozenset({"count", "profile", "profile_prob", "profile_counts"})
@@ -97,7 +97,7 @@ class GenericPyTorchRunner(ModelRunner):
 
     Heads are resolved from the model output by name: a dict key, a tuple index
     (``"0"``), a channel (``"ch:2"``) or ``"default"``. ``source_opts`` are
-    ``track_names``, ``rc_average``, ``batch_size`` and ``stride`` (see ``ModelRunner``).
+    ``track_names``, ``rc_average``, ``batch_size``, ``stride`` and ``cache_key`` (see ``ModelRunner``).
     """
 
     def __init__(
@@ -449,6 +449,7 @@ class CutHeadV4Runner(ModelRunner):
             **source_opts,
         )
         self.checkpoint_path = ckpt_path
+        self._checkpoint_id = _file_identity(ckpt_path)
         self.model = model.to(self.device)
         self.model.eval()
         # Pad irregular tail batches to fixed buckets on CUDA so CheriBlock
@@ -531,6 +532,9 @@ class CutHeadV4Runner(ModelRunner):
             stride=self.stride,
         )
         view.checkpoint_path = self.checkpoint_path
+        view._checkpoint_id = self._checkpoint_id
+        view._cache_key = self._cache_key
+        view._cache_off = self._cache_off
         view.model = self.model
         view.pad_batch = self.pad_batch
         view.cond = int(new_cond)
@@ -555,6 +559,12 @@ class CutHeadV4Runner(ModelRunner):
                 f"  2) Pass bias_center='batch' to explicitly opt into legacy per-batch centering, or\n"
                 f"  3) Use a checkpoint trained with bias_center_mode='ema' or 'none'."
             )
+
+    def _cache_key_extra(self) -> tuple | None:
+        mode = getattr(self.model.mnase_bias, "center_mode", "batch")
+        if mode == "batch" and self._fixed_bias_mean is None and not self._requires_bias_center:
+            return None  # bias_center="batch": the values depend on the batch, never cached
+        return (self.cond, self._fixed_bias_mean)
 
     @property
     def fixed_bias_mean(self) -> float | None:
@@ -865,6 +875,7 @@ class CherimoyaRunner(ModelRunner):
             **source_opts,
         )
         self.checkpoint_path = ckpt_path
+        self._checkpoint_id = _file_identity(ckpt_path)
         self.model = model.to(self.device)
         self.model.eval()
         self.pad_batch = self.device.type == "cuda"
@@ -875,6 +886,9 @@ class CherimoyaRunner(ModelRunner):
         # Mirror cherimoya.io.channel_permutation_from_groups: within each signal group,
         # RC reverses channel order (singleton stays fixed; stranded (+, -) swaps to (-, +)).
         self._rc_partner_track_idx = self._group_start + self._group_end - 1 - self.track_idx
+
+    def _cache_key_extra(self) -> tuple | None:
+        return (self.track_idx, self.group_idx)
 
     def _with_channel(self, track_idx: int, group_idx: int | None) -> CherimoyaRunner:
         """Create a lightweight weight-sharing view selecting *(track_idx, group_idx)*."""
@@ -894,6 +908,9 @@ class CherimoyaRunner(ModelRunner):
             stride=self.stride,
         )
         view.checkpoint_path = self.checkpoint_path
+        view._checkpoint_id = self._checkpoint_id
+        view._cache_key = self._cache_key
+        view._cache_off = self._cache_off
         view.model = self.model
         view.pad_batch = self.pad_batch
         view.track_idx = int(track_idx)

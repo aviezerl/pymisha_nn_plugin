@@ -10,6 +10,7 @@ returns the bins of every head in ``track_names``.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Sequence
 
 import numpy as np
@@ -40,6 +41,21 @@ def _resolve_amp_dtype(amp_dtype: str | torch.dtype | None) -> torch.dtype | Non
     raise ValueError(f"Unsupported amp_dtype={amp_dtype!r}; use None, 'bf16', or 'fp16'")
 
 
+def _file_identity(path: Any) -> tuple[str, int, int] | None:
+    """Path, size and modification time of a checkpoint file, or None when *path* is not a
+    file. The default identity of a runner loaded from a path, for ``cache_key``."""
+    if path is None:
+        return None
+    try:
+        real = os.path.realpath(os.fspath(path))
+        st = os.stat(real)
+    except (OSError, TypeError):
+        return None
+    if not os.path.isfile(real):
+        return None
+    return real, int(st.st_size), int(st.st_mtime_ns)
+
+
 class ModelRunner:
     """Base interface for neural models evaluated inside pymisha virtual tracks.
 
@@ -51,6 +67,16 @@ class ModelRunner:
     (``out_bin_size``), ``track_names``, ``score``, ``stride`` (None: the whole output
     span) and ``batch_size``. ``rc_average`` makes ``score`` average the forward and
     reverse-complement predictions (``rc_swap_pairs`` names strand-paired heads).
+
+    ``cache_key``: pymisha keeps the outputs of a model that has one in memory, per window
+    sequence, so later queries score only windows not seen before
+    (``pm.gvtrack_cache_clear()`` empties it, ``pm.CONFIG["model_cache_size"]`` bounds it).
+    A runner loaded from a checkpoint path gets a key from the file (path, size,
+    modification time); for a model object pass ``cache_key=`` (any hashable value that
+    identifies the weights) or leave it None for no caching. The runner adds its class and
+    the settings that change the output (``rc_average``, ``amp_dtype``, device type and the
+    adapter's own selection). Set ``runner.cache_key = None`` to switch caching off, and
+    change the key if the model's weights change in place.
     """
 
     in_window: int
@@ -77,6 +103,7 @@ class ModelRunner:
         rc_average: bool = False,
         batch_size: int = 128,
         stride: int | None = None,
+        cache_key: Any = None,
     ) -> None:
         self.in_window = _check_int_param(in_window, "in_window", minimum=1)
         self.in_bin_size = _check_int_param(in_bin_size, "in_bin_size", minimum=1)
@@ -95,6 +122,9 @@ class ModelRunner:
         self.stride = None if stride is None else _check_int_param(stride, "stride", minimum=1)
         self.pad_batch = False
         self.checkpoint_path = None
+        self._cache_key = cache_key      # the user's key; None: the checkpoint file's identity
+        self._checkpoint_id: tuple[str, int, int] | None = None
+        self._cache_off = False
         self._has_vtracks = False   # set once gvtrack_create_model registers a head
         self.n_forward_passes: int = 0
         self.n_windows_scored: int = 0
@@ -113,6 +143,26 @@ class ModelRunner:
     def bin_size(self) -> int:
         """bp per output bin (pymisha model source attribute)."""
         return self.out_bin_size
+
+    @property
+    def cache_key(self) -> Any:
+        """Key of pymisha's cache of model outputs (pymisha model source attribute), or None
+        for no caching."""
+        base = self._cache_key if self._cache_key is not None else self._checkpoint_id
+        extra = self._cache_key_extra()
+        if self._cache_off or base is None or extra is None:
+            return None
+        return (type(self).__name__, base, self.rc_average, str(self.amp_dtype), self.device.type, *extra)
+
+    @cache_key.setter
+    def cache_key(self, value: Any) -> None:
+        self._cache_key = value
+        self._cache_off = value is None
+
+    def _cache_key_extra(self) -> tuple | None:
+        """What an adapter adds to ``cache_key``: the settings of this runner that change the
+        output for a given sequence. None: outputs must not be cached."""
+        return ()
 
     def reset_stats(self) -> None:
         self.n_forward_passes = 0
@@ -146,7 +196,7 @@ class ModelRunner:
 
     def score(self, codes: np.ndarray) -> np.ndarray:
         """pymisha model source call: ``(n, seq_len)`` int8 base codes (0..3 = A, C, G, T;
-        -1 = N or past a chromosome end, one-hot all zeros) to ``(n, bins, len(track_names))``.
+        4 = N or past a chromosome end, one-hot all zeros) to ``(n, bins, len(track_names))``.
         """
         if self.in_bin_size != 1:
             raise ValueError(
@@ -158,7 +208,7 @@ class ModelRunner:
         codes = np.asarray(codes)
         n, length = codes.shape
         x = np.zeros((n, 4, length), dtype=np.float32)
-        r, p = np.nonzero(codes >= 0)
+        r, p = np.nonzero((codes >= 0) & (codes < 4))
         x[r, codes[r, p].astype(np.int64), p] = 1.0
         out = self.predict_padded(x, self.track_names, rc_average=self.rc_average)
         cols = []

@@ -167,7 +167,7 @@ var_df = pm.gextract_variants("cnn_profile", intervals=peaks, variants=snps, ite
 var_df["delta"] = var_df["cnn_profile.alt"] - var_df["cnn_profile.ref"]
 ```
 
-For saturation mutagenesis, pass a table with the three alternative bases of every position of interest. Heads with one value per window and the default `variants=None` are not supported by `gextract_variants` for model sources.
+For saturation mutagenesis, pass a table with the three alternative bases of every position of interest, or `variants=None` for every substitution inside the row itself. Heads with one value per window are not supported by `gextract_variants`.
 
 ---
 
@@ -212,8 +212,9 @@ See [GUIDE.md](GUIDE.md) for detailed recipes and adapter-specific documentation
 - The window placement modes (`tiled`, `tile_size`, `tile_flank`, `supports_tiled`, `stitch_stride`, `stitch_blend`) are gone: `pymisha` places the windows. `stitch_stride` is now `stride`.
 - `reduce` takes `pymisha` virtual track function names (`mean`, `sum`, `max`, `min`, ...); `center`, `lse`, callables and `reduce_scope` are gone.
 - `rc_average` and `batch_size` belong to the runner, shared by its virtual tracks.
-- `variant_reach` and the default saturation of `gextract_variants` are gone: pass `variants=`.
-- `clear_model_cache` is gone (`pymisha` keeps no predictions between queries).
+- `variant_reach` is gone: pass `variants=`, or `variants=None` for every substitution inside the row itself.
+- `clear_model_cache` is gone. `pymisha` keeps the outputs of a runner that has a `cache_key` (set for runners loaded from a checkpoint path; pass `cache_key=` for a model object) for the session: `pm.gvtrack_cache_clear()` empties it.
+- A profile head can be registered on an edited genome: `pm.gvtrack_create(name, runner, head=..., edits=pm.gseq_edit_shuffle(sites, k=2))` (see GUIDE.md, Recipe 5).
 
 ---
 

@@ -295,17 +295,84 @@ def test_grid_windows_from_chromosome_origin(device: str):
         summ = pm.gsummary("g_h0", intervals=scope, iterator=20)
         np.testing.assert_allclose(float(summ["Sum"]), float(df["v"].sum()), rtol=1e-5, atol=1e-4)
 
-    # An odd number of output bins has no centre bin boundary; pymisha refuses it
+    # An odd number of output bins is accepted
     pm.gvtrack_clear()
     pmnn.gvtrack_create_model(
-        "odd", lambda x: torch.zeros((len(x), 5), device=x.device), window=10, out_window=5, device=device
+        "odd", lambda x: torch.ones((len(x), 5), device=x.device), window=10, out_window=5, device=device
     )
-    raised = False
+    odd = pm.gextract("odd", intervals=scope, iterator=20, progress=False)
+    np.testing.assert_allclose(odd["odd"].to_numpy(), 1.0)
+
+
+def test_model_output_cache_and_cache_key(device: str):
+    """With a cache_key pymisha scores a window once per session; the key follows the
+    settings that change the output, and a runner without one is not cached."""
+    if not hasattr(pm, "gvtrack_cache_clear"):
+        pytest.skip("pymisha without the model output cache")
+    pm.gvtrack_cache_clear()
+    model = ToySeqCNN()
+    kw = dict(in_window=100, out_window=100, device=device, track_names=["h0", "h1"])
+    runner = pmnn.GenericPyTorchRunner(model, cache_key="toy", **kw)
+    assert pmnn.GenericPyTorchRunner(model, **kw).cache_key is None
+    other = pmnn.GenericPyTorchRunner(model, cache_key="toy", rc_average=True, **kw)
+    assert runner.cache_key != other.cache_key and hash(runner.cache_key) is not None
+
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    scope = pd.DataFrame({"chrom": [chrom0], "start": [10_000], "end": [12_000]})
+    pm.gvtrack_create("c_h0", runner, head="h0")
+    pm.gvtrack_create("c_h0max", runner, head="h0", func="max")
+    first = pm.gextract("c_h0", intervals=scope, iterator=20, progress=False)
+    assert runner.n_windows_scored >= 20
+    runner.reset_stats()
+    again = pm.gextract(["c_h0", "c_h0max"], intervals=scope, iterator=20, progress=False)
+    assert runner.n_windows_scored <= 1  # at most pymisha's probe of the output size
+    np.testing.assert_array_equal(first["c_h0"].to_numpy(), again["c_h0"].to_numpy())
+
+    runner.cache_key = None  # switched off: scored again
+    assert runner.cache_key is None
+    pm.gextract("c_h0", intervals=scope, iterator=20, progress=False)
+    assert runner.n_windows_scored >= 20
+    pm.gvtrack_cache_clear()
+
+    # A runner loaded from a file is keyed by the file; views add their selection
+    with tempfile.NamedTemporaryFile(suffix=".pt") as fh:
+        fh.write(b"weights")
+        fh.flush()
+        from pymisha_nn.engine import _file_identity
+
+        ident = _file_identity(fh.name)
+        assert ident is not None and ident[1] == 7
+        loaded = pmnn.GenericPyTorchRunner(model, **kw)
+        loaded._checkpoint_id = ident
+        assert loaded.cache_key is not None and ident in loaded.cache_key
+    assert _file_identity(None) is None and _file_identity("/no/such/file") is None
+
+
+def test_knockout_with_edits(device: str):
+    """A profile head with edits= predicts the edited genome next to the reference."""
+    import inspect
+
+    if "edits" not in inspect.signature(pm.gvtrack_create).parameters:
+        pytest.skip("pymisha without edits=")
+    model = ToySeqCNN()
+    runner = pmnn.GenericPyTorchRunner(model, in_window=100, out_window=100, device=device, track_names=["h0"])
+    chrom0 = str(pm.gintervals_all()["chrom"].iloc[0])
+    site = pd.DataFrame({"chrom": [chrom0], "start": [5040], "end": [5060]})
+    ko = pm.gseq_edit_implant(site, "A" * 20)
+    pm.gvtrack_create("ko_ref", runner, head="h0")
+    pm.gvtrack_create("ko_alt", runner, head="h0", edits=ko)
+    iv = pd.DataFrame({"chrom": chrom0, "start": [5040, 9040], "end": [5060, 9060]})
     try:
-        pm.gextract("odd", intervals=scope, iterator=20, progress=False)
-    except ValueError:
-        raised = True
-    assert raised
+        res = pm.gextract(["ko_ref", "ko_alt"], intervals=iv, iterator=iv, progress=False)
+    except NotImplementedError:
+        pytest.skip("this pymisha does not read model windows with edits yet")
+    seq = pm.gseq_extract(pd.DataFrame({"chrom": [chrom0], "start": [5000], "end": [5100]}))[0]
+    x = torch.from_numpy(pmnn.encode_sequences_to_onehot([seq[:40] + "A" * 20 + seq[60:]], 100)).to(device)
+    with torch.inference_mode():
+        want = float(model.to(device)(x)["h0"][0, 40:60].mean().cpu())
+    res = res.sort_values("intervalID")
+    np.testing.assert_allclose(res["ko_alt"].iloc[0], want, rtol=1e-5, atol=1e-5)
+    assert res["ko_alt"].iloc[1] == res["ko_ref"].iloc[1]  # a window that does not touch the edit
 
 
 def test_track_input_cnn_parity(device: str):
@@ -434,13 +501,20 @@ def test_gextract_variants_explicit_table(device: str):
         np.testing.assert_allclose(row["cnn_var.alt"], y_alt, rtol=1e-5, atol=1e-5)
 
     pmnn.gvtrack_create_model("cnn_var_sc", model, window=100, head="scalar", device=device)
-    for expr, kw in (("cnn_var", {}), ("cnn_var_sc", {"variants": variants})):
-        raised = False
-        try:
-            pm.gextract_variants(expr, intervals=iv, iterator=iv, **kw)
-        except ValueError:
-            raised = True
-        assert raised, f"gextract_variants({expr!r}, {kw}) should be refused"
+    # variants=None is every substitution in the row itself: the same three here
+    sat = pm.gextract_variants("cnn_var", intervals=iv, iterator=iv)
+    key = ["pos", "alt"]
+    pd.testing.assert_frame_equal(
+        sat.sort_values(key).reset_index(drop=True)[[*key, "cnn_var.ref", "cnn_var.alt"]],
+        res.sort_values(key).reset_index(drop=True)[[*key, "cnn_var.ref", "cnn_var.alt"]],
+    )
+    # A head with one value per window is a function source without a variants parameter
+    raised = False
+    try:
+        pm.gextract_variants("cnn_var_sc", intervals=iv, iterator=iv, variants=variants)
+    except ValueError:
+        raised = True
+    assert raised, "gextract_variants on a one-value head should be refused"
 
 
 def test_no_pymisha_patching(device: str):
